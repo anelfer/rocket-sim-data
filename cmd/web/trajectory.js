@@ -40,8 +40,8 @@ const EVENT_STYLE = {
   'liftoff':         { c: '#4ea87a', t: 'Старт' },
   'separation':      { c: '#e0e6ef', t: 'Разделение' },
   'second-stage':    { c: '#4a9edd', t: 'Вторая ступень' },
-  'boostback-start': { c: '#d9534f', t: 'Разворотный импульс' },
-  'flip':            { c: '#f07a5a', t: 'Разворот завершён' },
+  'boostback-start': { c: '#d9534f', t: 'Начало возврата' },
+  'flip':            { c: '#f07a5a', t: 'Начало рабочего boostback' },
   'boostback-end':   { c: '#d97ad9', t: 'Конец разворотного импульса' },
   'coast':           { c: '#7f8da0', t: 'Баллистика' },
   'circularization': { c: '#4a9edd', t: 'Довыведение' },
@@ -451,12 +451,14 @@ function drawTrack(ctx, cam, w, h, R, pts, body, color, highlight) {
 // разворотный импульс, — по событиям, а не по догадке о времени.
 function boostbackRange() {
   if (!S.run) return null;
-  let from = null, to = null;
+  let from = null, phaseStart = null, to = null;
   for (const e of S.run.events) {
     if (e.body !== 'booster') continue;
-    if (e.kind === 'boostback-start' && from === null) from = e.index;
+    if (e.kind === 'boostback-start' && phaseStart === null) phaseStart = e.index;
+    if (e.kind === 'flip' && from === null) from = e.index;
     if (e.kind === 'boostback-end' && to === null) to = e.index;
   }
+  if (from === null) from = phaseStart;
   if (from === null) return null;
   if (to === null) to = S.run.booster.length - 1;
   return { from, to };
@@ -646,6 +648,29 @@ function plot2d(ctx, pts, body, color, highlight, X, Y) {
     ctx.moveTo(X(pts[i - 1].dr), Y(pts[i - 1].alt));
     ctx.lineTo(X(pts[i].dr), Y(pts[i].alt));
     ctx.stroke();
+  }
+  // Дальность до площадки сначала растёт, затем уменьшается, поэтому две
+  // ветви возврата могут лечь почти друг на друга. Стрелки только на рабочей
+  // части boostback показывают направление времени без изменения данных.
+  if (highlight && highlight.to > highlight.from) {
+    const from = Math.max(highlight.from + 5, 5);
+    const to = Math.min(highlight.to, pts.length - 1);
+    const stride = Math.max(7, Math.ceil((to - from) / 5));
+    for (let i = from; i <= to; i += stride) {
+      const j = Math.max(highlight.from, i - 4);
+      const x = X(pts[i].dr), y = Y(pts[i].alt);
+      const dx = x - X(pts[j].dr), dy = y - Y(pts[j].alt);
+      if (Math.hypot(dx, dy) < 3) continue;
+      const angle = Math.atan2(dy, dx);
+      const size = 5;
+      ctx.fillStyle = COLORS.boostback;
+      ctx.beginPath();
+      ctx.moveTo(x + Math.cos(angle) * size, y + Math.sin(angle) * size);
+      ctx.lineTo(x + Math.cos(angle + 2.55) * size, y + Math.sin(angle + 2.55) * size);
+      ctx.lineTo(x + Math.cos(angle - 2.55) * size, y + Math.sin(angle - 2.55) * size);
+      ctx.closePath();
+      ctx.fill();
+    }
   }
   // В список для наведения попадают только точки, реально видимые в
   // области графика: иначе при приближении курсор у края цеплял бы точку,

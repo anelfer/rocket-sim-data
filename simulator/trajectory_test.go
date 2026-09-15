@@ -83,6 +83,30 @@ func TestTrajectory_CoordinatesMatchAltitude(t *testing.T) {
 	check("бустер", run.Booster)
 }
 
+// После захвата или разрушения состояние хранится на времени фактической
+// остановки. Новое время кадра меняет только подпись T+, но не должно повторно
+// вращать уже замороженную ECI-точку и рисовать движение по поверхности.
+func TestTrajectory_FrozenStateUsesItsOwnEpoch(t *testing.T) {
+	stateAt := 120.0
+	target := physics.Geodetic{Latitude: 25.997, Longitude: -97.157, Altitude: 0}
+	ecef := physics.GeodeticToECEF(physics.Geodetic{
+		Latitude: 25.998, Longitude: -97.156, Altitude: 100,
+	})
+	position := physics.ECEFToECI(ecef, stateAt)
+	velocity := physics.CorotatingVelocity(position)
+
+	a := trajectoryPointOf(120, stateAt, position, velocity, "Destroyed", target)
+	b := trajectoryPointOf(720, stateAt, position, velocity, "Destroyed", target)
+	if a.Time == b.Time {
+		t.Fatal("время кадра не изменилось")
+	}
+	if a.X != b.X || a.Y != b.Y || a.Z != b.Z ||
+		a.Latitude != b.Latitude || a.Longitude != b.Longitude ||
+		a.Downrange != b.Downrange {
+		t.Fatalf("замороженная ступень сдвинулась на графике: %+v -> %+v", a, b)
+	}
+}
+
 // Точка старта записи обязана совпадать со стартовым комплексом: трасса
 // начинается там, где стоит ракета, а не «примерно там».
 func TestTrajectory_StartsAtPad(t *testing.T) {

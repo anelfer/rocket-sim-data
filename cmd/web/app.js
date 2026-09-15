@@ -1710,6 +1710,7 @@ function renderBoosterPanel(b) {
     const head = el('div', `kv s-${c.catchSuccess ? 'normal'
       : c.catchCrossed ? 'critical' : 'warning'}`);
     head.append(el('span', null, c.catchSuccess ? 'ЗАХВАТ БАШНЕЙ'
+      : c.catchImpact ? 'УДАР О РУКИ БАШНИ'
       : c.catchCrossed ? 'ПРОМАХ ЗАХВАТА' : 'подход к зоне захвата'));
     head.append(el('b', null, `${num(c.catchMissHorizontal, 1)} м`));
     box.append(head);
@@ -1734,6 +1735,9 @@ function renderBoosterPanel(b) {
     crow('Бок. скорость', c.catchHorizontalVelocity, 1, 'м/с');
     crow('Наклон', c.catchTilt, 1, '°');
     crow('Вращение', c.catchAngularRate, 1, '°/с');
+    crow('Смещение рук', c.armAcross, 1, 'м');
+    crow('Скорость рук', c.armVelocity, 1, 'м/с');
+    crow('Просвет рук', c.armGapCurrent, 1, 'м');
     box.append(cg);
 
     if (!c.catchCrossed) {

@@ -100,6 +100,92 @@ func TestCatchRejectsMissedGap(t *testing.T) {
 	}
 }
 
+func TestMovingArmsTrimLateralCatchError(t *testing.T) {
+	tower := newCatchTower(vehicle.StarshipConfig())
+	tAlong, _, tUp := tower.Target()
+	p := catchPass{
+		Valid: true, Crossed: true,
+		Along: tAlong, Across: 4, Up: tUp,
+		Vertical: 1, Horizontal: 0.5, Tilt: 1, AngularRate: 0.5,
+		ArmAcross: 4,
+	}
+	if !tower.caught(p) {
+		t.Fatal("сопровождение рук не компенсировало допустимый поперечный уход")
+	}
+}
+
+func TestArmContactCoversFinitePhysicalReach(t *testing.T) {
+	tower := newCatchTower(vehicle.StarshipConfig())
+	_, _, tUp := tower.Target()
+	p := catchPass{
+		Valid: true, Crossed: true, Up: tUp,
+		Along:  tower.TowerWidth/2 + tower.ArmLength,
+		Across: tower.ArmGap / 2,
+	}
+	if !tower.armContact(p) {
+		t.Fatal("пересечение корпуса с концом руки не распознано как контакт")
+	}
+	p.Along += 2*tower.BodyRadius + 1
+	if tower.armContact(p) {
+		t.Fatal("пролёт за физическим концом руки ошибочно признан контактом")
+	}
+}
+
+func TestTowerArmTrackerRespectsTravelAndMovesTowardVehicle(t *testing.T) {
+	b, _ := boosterInCoast(t, 1)
+	if math.Abs(b.towerArmGap-b.tower.ArmOpenGap) > 1e-9 {
+		t.Fatalf("до снижения руки должны быть разведены: %.2f вместо %.2f м",
+			b.towerArmGap, b.tower.ArmOpenGap)
+	}
+	target := b.tower.TargetECEF().
+		Add(b.tower.across.Scale(4)).
+		Add(b.tower.up.Scale(25))
+	b.state.Position = physics.ECEFToECI(target, b.elapsed)
+	down := physics.ECEFToECI(b.tower.up.Scale(-5), b.elapsed)
+	b.state.Velocity = physics.CorotatingVelocity(b.state.Position).Add(down)
+
+	for i := 0; i < 200; i++ {
+		b.updateTowerArms(b.state, b.elapsed, 0.05)
+	}
+	if b.towerArmAcross <= 0 || b.towerArmAcross > b.tower.ArmTrackRange {
+		t.Fatalf("каретка пришла в недопустимое положение %.2f м", b.towerArmAcross)
+	}
+	if math.Abs(b.towerArmVelocity) > b.tower.ArmTrackSpeed+1e-9 {
+		t.Fatalf("скорость каретки %.2f превышает предел %.2f м/с",
+			b.towerArmVelocity, b.tower.ArmTrackSpeed)
+	}
+	if math.Abs(b.towerArmGap-b.tower.ArmGap) > 1e-9 {
+		t.Fatalf("руки не сомкнулись до рабочего просвета: %.2f вместо %.2f м",
+			b.towerArmGap, b.tower.ArmGap)
+	}
+}
+
+func TestTiltedBodyCannotPassThroughTowerArms(t *testing.T) {
+	cfg := vehicle.StarshipConfig()
+	tower := newCatchTower(cfg)
+	position := tower.TargetECEF()
+	q, _ := physics.AimBasis(tower.up, tower.across)
+	b := Booster{
+		Config:      cfg,
+		flightBody:  &flightBody{attitude: VehicleAttitude{Orientation: q}},
+		tower:       tower,
+		towerArmGap: tower.ArmGap,
+	}
+
+	centered := VehicleState{Position: physics.ECEFToECI(position, 0)}
+	if b.intersectsArms(centered, 0) {
+		t.Fatal("вертикальный корпус в центре рабочего просвета касается руки")
+	}
+
+	// В рабочем просвете остаётся только 2.5 м бокового запаса для корпуса
+	// радиусом 4.5 м. Смещение на 3 м уже означает реальное пересечение.
+	offset := position.Add(tower.across.Scale(3))
+	striking := VehicleState{Position: physics.ECEFToECI(offset, 0)}
+	if !b.intersectsArms(striking, 0) {
+		t.Fatal("корпус, пересекающий внутреннюю кромку руки, прошёл сквозь неё")
+	}
+}
+
 // Скорость и наклон входят в условие наравне с положением: попасть в просвет
 // на сорока метрах в секунду — это не захват, а удар.
 func TestCatchRejectsExcessiveState(t *testing.T) {

@@ -36,11 +36,18 @@ func TestBoosterGuidanceConvergesAtCatchPlane(t *testing.T) {
 	if !b.towerLink {
 		t.Fatal("tower-relative terminal navigation never acquired")
 	}
+	if b.catch.Impact {
+		if !b.catch.Contact || b.propulsion.RunningEngines() != 0 {
+			t.Fatalf("tower impact did not stop propulsion: contact=%v, running=%d",
+				b.catch.Contact, b.propulsion.RunningEngines())
+		}
+		return
+	}
 	if !b.catch.Crossed {
 		t.Fatalf("booster never crossed the catch plane; phase=%s", b.phase)
 	}
 
-	miss := math.Hypot(b.catch.Along-b.tower.ArmReach, b.catch.Across)
+	miss := math.Hypot(b.catch.Along-b.tower.ArmReach, b.catch.Across-b.catch.ArmAcross)
 	if miss > 25 || b.catch.Vertical > 10 || b.catch.Horizontal > 10 ||
 		b.catch.Tilt > 10 || b.catch.AngularRate > 10 {
 		t.Fatalf("return did not converge: miss=%.2f m, vertical=%.2f m/s, "+

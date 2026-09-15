@@ -453,6 +453,18 @@ function blendFrames() {
         ...f, deflection: mix(ba.gridFins[i].deflection, f.deflection),
       }));
     }
+    if (ba.catch && bb.catch) {
+      out.booster.catch = { ...bb.catch };
+      if (Number.isFinite(ba.catch.armAcross) && Number.isFinite(bb.catch.armAcross)) {
+        out.booster.catch.armAcross = mix(ba.catch.armAcross, bb.catch.armAcross);
+      }
+      if (Number.isFinite(ba.catch.armVelocity) && Number.isFinite(bb.catch.armVelocity)) {
+        out.booster.catch.armVelocity = mix(ba.catch.armVelocity, bb.catch.armVelocity);
+      }
+      if (Number.isFinite(ba.catch.armGapCurrent) && Number.isFinite(bb.catch.armGapCurrent)) {
+        out.booster.catch.armGapCurrent = mix(ba.catch.armGapCurrent, bb.catch.armGapCurrent);
+      }
+    }
   }
   return out;
 }
@@ -648,7 +660,9 @@ function boosterHudLines(b, t) {
   if (fin) lines.push(`рули ${fin}`);
   if (b.phase === 'Caught') lines.push('ПОЙМАН БАШНЕЙ');
   lines.push(...catchLines(b.catch));
-  if (b.destroyed) lines.push('РАЗРУШЕН: приводнился и завалился набок');
+  if (b.destroyed) lines.push(b.catch && b.catch.catchImpact
+    ? 'РАЗРУШЕН: удар о руки башни, двигатели выключены'
+    : 'РАЗРУШЕН: приводнился и завалился набок');
   return lines;
 }
 
@@ -1580,27 +1594,33 @@ function towerFaces(faces, t) {
     }
   }
 
-  // Руки: две балки на высоте захвата, просвет между ними — то самое, во что
-  // обязан войти корпус.
+  // Руки: каретка немного смещает центр просвета поперёк траектории, следуя
+  // за бустером. Фактический просвет приходит из физической модели: при
+  // контакте рендерер не имеет права мгновенно переставлять тяжёлые балки.
+  const catchState = (t && t.catch) || {};
+  const armAcross = Number.isFinite(catchState.armAcross) ? catchState.armAcross : 0;
+  const renderedGap = Number.isFinite(catchState.armGapCurrent) && catchState.armGapCurrent > 0
+    ? catchState.armGapCurrent
+    : (g.armOpenGap || g.armGap);
   const armMid = w + g.armLength / 2;
-  const side = g.armGap / 2 + g.armWidth / 2;
+  const side = renderedGap / 2 + g.armWidth / 2;
   for (const s of [1, -1]) {
-    boxFaces(faces, P, [armMid, s * side, g.armHeight],
+    boxFaces(faces, P, [armMid, armAcross + s * side, g.armHeight],
       [g.armLength / 2, g.armWidth / 2, g.armThickness / 2], ARM_STEEL);
     // Обойма на конце руки — по ней видно, где руки смыкаются.
-    boxFaces(faces, P, [g.armReach, s * (g.armGap / 2 + 0.6), g.armHeight],
+    boxFaces(faces, P, [g.armReach, armAcross + s * (renderedGap / 2 + 0.6), g.armHeight],
       [3.0, 0.6, g.armThickness / 2 + 0.4], [190, 160, 90]);
   }
 
   // Коридор захвата: прозрачный объём от высоты опорной точки до рук —
   // канал, по которому корпус обязан пройти.
   const chTop = g.armHeight + 6;
-  boxFaces(faces, P, [g.armReach, 0, (g.catchHeight + chTop) / 2],
+  boxFaces(faces, P, [g.armReach, armAcross, (g.catchHeight + chTop) / 2],
     [g.corridorAlong, g.corridorAcross, (chTop - g.catchHeight) / 2],
     [70, 190, 255], { glow: 0.10 });
 
   // Само окно захвата — допуск на опорную точку корпуса.
-  boxFaces(faces, P, [g.armReach, 0, g.catchHeight],
+  boxFaces(faces, P, [g.armReach, armAcross, g.catchHeight],
     [g.corridorAlong, g.corridorAcross, g.catchWindow],
     [90, 255, 170], { glow: 0.22 });
 }
@@ -1619,7 +1639,8 @@ function drawCatch(ctx, cam, t) {
 
   const P = towerMapper(g, base);
   const c = t.catch || {};
-  const centre = P(g.armReach, 0, g.catchHeight);
+  const armAcross = Number.isFinite(c.armAcross) ? c.armAcross : 0;
+  const centre = P(g.armReach, armAcross, g.catchHeight);
 
   const mark = (p, colour, r) => {
     const s = project(p, cam);
@@ -1665,7 +1686,8 @@ function drawCatch(ctx, cam, t) {
     if (Number.isFinite(miss)) {
       ctx.fillStyle = colour;
       ctx.font = 'bold 12px ui-monospace, monospace';
-      ctx.fillText(`${hit ? 'ЗАХВАТ' : 'ПРОМАХ'}: ${num(miss, 0)} м`,
+      const result = hit ? 'ЗАХВАТ' : c.catchImpact ? 'УДАР' : 'ПРОМАХ';
+      ctx.fillText(`${result}: ${num(miss, 0)} м`,
         (sc.x + sa.x) / 2 + 8, (sc.y + sa.y) / 2 - 6);
     }
   }
@@ -1684,7 +1706,8 @@ function buildCatchCamera(t, w, h) {
   if (!base) { leaveCatchCamera(); return null; }
 
   const P = towerMapper(g, base);
-  const centre = P(g.armReach, 0, g.catchHeight);
+  const armAcross = t.catch && Number.isFinite(t.catch.armAcross) ? t.catch.armAcross : 0;
+  const centre = P(g.armReach, armAcross, g.catchHeight);
   if (vLen(centre) > 1500) { leaveCatchCamera(); return null; }
 
   if (!S3.catchCam) {
@@ -1731,12 +1754,18 @@ function catchLines(c) {
   const out = [];
   if (c.catchSuccess) {
     out.push(`ЗАХВАТ: промах ${num(c.catchMissHorizontal, 1)} м`);
+  } else if (c.catchImpact) {
+    out.push(`УДАР О РУКИ: промах ${num(c.catchMissHorizontal, 1)} м`);
   } else if (c.catchCrossed) {
     out.push(`ПРОМАХ ЗАХВАТА: ${num(c.catchMissHorizontal, 0)} м`);
   } else {
     out.push(`подход к зоне: ${num(c.catchMissHorizontal, 0)} м`);
   }
   out.push(`вдоль ${num(c.catchMissX, 0)} · поперёк ${num(c.catchMissY, 0)} · верт ${num(c.catchMissZ, 0)} м`);
+  if (Number.isFinite(c.armAcross)) out.push(`сопровождение рук ${num(c.armAcross, 1)} м`);
+  if (Number.isFinite(c.armGapCurrent) && c.armGapCurrent > 0) {
+    out.push(`просвет рук ${num(c.armGapCurrent, 1)} м`);
+  }
   if (Number.isFinite(c.catchMiss3D)) out.push(`полный промах ${num(c.catchMiss3D, 0)} м`);
   if (Number.isFinite(c.catchMissDownrange)) {
     out.push(`продольный ${num(c.catchMissDownrange, 0)} · боковой ${num(c.catchMissCrossrange, 0)} м`);

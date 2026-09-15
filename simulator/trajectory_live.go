@@ -99,12 +99,12 @@ func (s *Simulation) observeLive() {
 
 	sink := &liveEventSink{live: l}
 
-	shipPoint := trajectoryPointOf(t, s.state.Position, s.state.Velocity,
+	shipPoint := trajectoryPointOf(t, t, s.state.Position, s.state.Velocity,
 		s.phase.String(), target)
 	l.ship.observe(t, shipPoint, liveTrajectorySample, sink, "Корабль")
 
-	if b := s.detachedBooster(); b != nil {
-		bp := trajectoryPointOf(t, b.state.Position, b.state.Velocity,
+	if b := s.detachedBooster(); b != nil && !l.booster.done {
+		bp := trajectoryPointOf(t, b.reportElapsed(t), b.state.Position, b.state.Velocity,
 			b.phase.String(), target)
 		first := len(l.booster.points) == 0
 		l.booster.observe(t, bp, liveTrajectorySample, sink, "Бустер")
@@ -116,6 +116,9 @@ func (s *Simulation) observeLive() {
 			l.flipSeen = true
 			sink.addEvent(&l.booster, "booster", "flip",
 				"Разворот завершён, начат разворотный импульс", b.boostbackBurnStart)
+		}
+		if b.phase == BoosterCaught || b.phase == BoosterDestroyed {
+			l.booster.done = true
 		}
 	}
 }

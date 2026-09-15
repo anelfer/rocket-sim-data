@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"rocketTelemetrySim/simulator/physics"
+	"rocketTelemetrySim/simulator/vehicle"
 )
 
 // -----------------------------------------------------------------------------
@@ -122,5 +123,45 @@ func TestSplashdown_TotalSpeedCombinesHorizontalAndVertical(t *testing.T) {
 	if b.splashTotalSpeed <= softLimit {
 		t.Errorf("полная скорость касания %.1f м/с ошибочно в пределах softLimit=%.1f — "+
 			"горизонтальная составляющая (%.1f м/с) не должна теряться", b.splashTotalSpeed, softLimit, vh)
+	}
+}
+
+func TestAdvanceToppleStopsAtGroundAndLiesOnSide(t *testing.T) {
+	cfg := vehicle.StarshipConfig()
+	position := physics.GeodeticToECEF(physics.Geodetic{
+		Latitude: cfg.LaunchLatitude, Longitude: cfg.LaunchLongitude,
+	})
+	frame := physics.NewLocalFrame(position)
+	q, _ := physics.AimBasis(frame.Up, frame.East)
+	b := &Booster{
+		Config: cfg,
+		flightBody: &flightBody{
+			state: VehicleState{
+				Position: position,
+				Velocity: physics.CorotatingVelocity(position),
+			},
+			attitude: VehicleAttitude{Orientation: q},
+		},
+		phase:           BoosterSplashdown,
+		tower:           newCatchTower(cfg),
+		toppleDirection: frame.East,
+	}
+
+	for i := 0; i < 200 && b.phase == BoosterSplashdown; i++ {
+		b.advanceTopple(0.05)
+		if altitude := b.state.Altitude(); altitude < -1e-6 {
+			t.Fatalf("при заваливании корпус ушёл под поверхность на %.6f м", -altitude)
+		}
+		bodyUp := b.attitude.Orientation.Rotate(physics.Vec3{X: 1}).Unit().
+			Dot(b.state.Position.Unit())
+		if bodyUp < -1e-9 {
+			t.Fatalf("корпус перевернулся верхом вниз сквозь поверхность: cos=%.6f", bodyUp)
+		}
+	}
+	if b.phase != BoosterDestroyed {
+		t.Fatalf("после заваливания корпус не перешёл в Destroyed: %v", b.phase)
+	}
+	if got := b.toppleTilt; math.Abs(got-90) > 1e-9 {
+		t.Fatalf("конечный угол завала %.3f°, ожидалось 90°", got)
 	}
 }

@@ -23,11 +23,10 @@ import (
 // Здесь описана геометрия башни и зона захвата, и считается промах ОТНОСИТЕЛЬНО
 // ЦЕНТРА ЭТОЙ ЗОНЫ, а не относительно основания башни.
 //
-// Что здесь НАМЕРЕННО не делается: наведение не переключается на новую цель.
-// Сначала нужно увидеть, какова настоящая ошибка относительно зоны захвата —
-// поэтому башня, цель и диагностика прохождения плоскости рук появляются
-// раньше, чем терминальная задача узнает про них. Иначе выпуклая задача будет
-// переписана вслепую, под цель, ошибку относительно которой ещё никто не мерил.
+// Терминальное наведение целится в неподвижный номинальный центр, а наземный
+// контур в последние метры подводит ограниченную по ходу и динамике каретку к
+// прогнозируемой точке прохода. Поэтому ни одна сторона не получает права
+// телепортировать цель вслед за собственной ошибкой.
 // -----------------------------------------------------------------------------
 
 // CatchTower — башня-ловушка (Mechazilla) и её зона захвата.
@@ -68,6 +67,15 @@ type CatchTower struct {
 	ArmGap       float64 `json:"armGap"`       // просвет между руками, м
 	ArmThickness float64 `json:"armThickness"` // толщина руки по вертикали, м
 	ArmWidth     float64 `json:"armWidth"`     // ширина руки в плане, м
+	// ArmTrack* describe the small lateral trim of the moving catch carriage.
+	// Public SpaceX material confirms active vehicle tracking, but does not
+	// publish travel, speed or acceleration; these remain explicit simulator
+	// assumptions rather than hidden catch tolerances.
+	ArmTrackRange float64 `json:"armTrackRange"`
+	ArmTrackSpeed float64 `json:"armTrackSpeed"`
+	ArmTrackAccel float64 `json:"armTrackAccel"`
+	ArmOpenGap    float64 `json:"armOpenGap"`
+	ArmCloseSpeed float64 `json:"armCloseSpeed"`
 
 	// ArmHeight — высота рук над грунтом, м. На этом уровне руки смыкаются
 	// вокруг корпуса, и на нём же они рисуются.
@@ -120,17 +128,22 @@ type CatchTower struct {
 // на уровне решётчатых рулей: пойманная ступень висит срезом сопел заметно выше
 // стола, а не стоит на нём.
 const (
-	catchTowerHeight  = 146.0
-	catchTowerWidth   = 12.0
-	catchTowerBays    = 9
-	catchTableHeight  = 20.0
-	catchTableRadius  = 18.0
-	catchArmLength    = 45.0
-	catchArmGap       = 14.0
-	catchArmThickness = 3.0
-	catchArmWidth     = 4.0
-	catchArmReach     = 40.0
-	catchArmHeight    = 96.0
+	catchTowerHeight   = 146.0
+	catchTowerWidth    = 12.0
+	catchTowerBays     = 9
+	catchTableHeight   = 20.0
+	catchTableRadius   = 18.0
+	catchArmLength     = 45.0
+	catchArmGap        = 14.0
+	catchArmThickness  = 3.0
+	catchArmWidth      = 4.0
+	catchArmReach      = 40.0
+	catchArmHeight     = 96.0
+	catchArmTrackRange = 5.0
+	catchArmTrackSpeed = 2.0
+	catchArmTrackAccel = 1.0
+	catchArmOpenGap    = 30.0
+	catchArmCloseSpeed = 3.0
 
 	// catchLugFraction — где по длине корпуса стоят цапфы: под решётчатыми
 	// рулями, у самого верха ступени.
@@ -182,6 +195,11 @@ func newCatchTower(cfg vehicle.Config) CatchTower {
 		ArmGap:         catchArmGap,
 		ArmThickness:   catchArmThickness,
 		ArmWidth:       catchArmWidth,
+		ArmTrackRange:  catchArmTrackRange,
+		ArmTrackSpeed:  catchArmTrackSpeed,
+		ArmTrackAccel:  catchArmTrackAccel,
+		ArmOpenGap:     catchArmOpenGap,
+		ArmCloseSpeed:  catchArmCloseSpeed,
 		ArmHeight:      catchArmHeight,
 		LugHeight:      catchLugFraction * cfg.FirstStageLength,
 		CatchHeight:    catchArmHeight - catchLugFraction*cfg.FirstStageLength,
@@ -266,6 +284,11 @@ type catchPass struct {
 	Horizontal        float64 // боковая скорость, м/с
 	Tilt              float64 // наклон корпуса от вертикали, град
 	AngularRate       float64 // модуль угловой скорости, град/с
+	ArmAcross         float64 // положение центра просвета, м
+	ArmVelocity       float64 // скорость сопровождения поперёк рук, м/с
+	ArmGap            float64 // фактический просвет между руками, м
+	Contact           bool    // руки коснулись корпуса/узлов захвата
+	Impact            bool    // контакт превысил условия штатного захвата
 
 	Downrange  float64 // продольный промах вдоль курса отлёта, м
 	Crossrange float64 // боковой промах поперёк него, м
@@ -276,6 +299,64 @@ type catchPass struct {
 // catchWatchAltitude — с какой высоты над плоскостью захвата начинается
 // слежение за ближайшим подходом, м.
 const catchWatchAltitude = 5000.0
+
+// Смыкание начинается раньше поперечного сопровождения: каретке достаточно
+// небольшого хода, а каждой руке надо пройти восемь метров от безопасного
+// стартового раскрытия до рабочего просвета.
+const catchArmCloseAltitude = 1500.0
+
+// Последние 300 м над плоскостью — терминальное сопровождение: выше прогноз
+// ещё заметно меняется под действием бортового контура, а тяжёлой каретке нет
+// смысла гоняться за каждым его переходным процессом.
+const catchArmTrackAltitude = 300.0
+
+// updateTowerArms advances the lateral catch-carriage trim. The controller is
+// critically damped and then limited by the configured mechanical travel,
+// speed and acceleration. It follows the tower's own geometric observation,
+// independent of the booster's guidance estimate.
+func (b *Booster) updateTowerArms(prev VehicleState, prevElapsed, dt float64) {
+	if dt <= 0 || b.catch.Crossed || b.phase == BoosterCaught || b.phase == BoosterDestroyed {
+		return
+	}
+
+	if b.towerArmGap <= 0 {
+		b.towerArmGap = b.tower.ArmOpenGap
+	}
+
+	target := 0.0
+	_, across, up := b.tower.decompose(b.state.Position, b.elapsed)
+	groundECI := b.state.Velocity.Sub(physics.CorotatingVelocity(b.state.Position))
+	groundECEF := physics.ECIToECEF(groundECI, b.elapsed)
+	descending := groundECEF.Dot(b.tower.up) < 0
+	if descending && up >= b.tower.CatchHeight && up-b.tower.CatchHeight <= catchArmCloseAltitude {
+		b.towerArmGap = math.Max(b.tower.ArmGap,
+			b.towerArmGap-b.tower.ArmCloseSpeed*dt)
+	}
+	if descending && up >= b.tower.CatchHeight && up-b.tower.CatchHeight <= catchArmTrackAltitude {
+		acrossVelocity := groundECEF.Dot(b.tower.across)
+		prevGroundECI := prev.Velocity.Sub(physics.CorotatingVelocity(prev.Position))
+		prevGroundECEF := physics.ECIToECEF(prevGroundECI, prevElapsed)
+		acrossAccel := physics.Clamp((acrossVelocity-prevGroundECEF.Dot(b.tower.across))/dt, -10, 10)
+		descent := math.Max(-groundECEF.Dot(b.tower.up), 1)
+		timeToPlane := physics.Clamp((up-b.tower.CatchHeight)/descent, 0, 20)
+		interceptAcross := across + acrossVelocity*timeToPlane +
+			0.5*acrossAccel*timeToPlane*timeToPlane
+		target = physics.Clamp(interceptAcross, -b.tower.ArmTrackRange, b.tower.ArmTrackRange)
+	}
+
+	const bandwidth = 0.8
+	accel := bandwidth*bandwidth*(target-b.towerArmAcross) -
+		2*bandwidth*b.towerArmVelocity
+	accel = physics.Clamp(accel, -b.tower.ArmTrackAccel, b.tower.ArmTrackAccel)
+	b.towerArmVelocity = physics.Clamp(b.towerArmVelocity+accel*dt,
+		-b.tower.ArmTrackSpeed, b.tower.ArmTrackSpeed)
+	next := b.towerArmAcross + b.towerArmVelocity*dt
+	if (target-b.towerArmAcross)*(target-next) < 0 {
+		next = target
+		b.towerArmVelocity = 0
+	}
+	b.towerArmAcross = physics.Clamp(next, -b.tower.ArmTrackRange, b.tower.ArmTrackRange)
+}
 
 // updateCatch следит за пересечением плоскости захвата.
 //
@@ -288,9 +369,11 @@ func (b *Booster) updateCatch(prev VehicleState, prevElapsed float64) {
 		return
 	}
 
-	h := b.tower.CatchHeight
-	_, _, wasUp := b.tower.decompose(prev.Position, prevElapsed)
-	_, _, nowUp := b.tower.decompose(b.state.Position, b.elapsed)
+	wasPoint, _ := b.catchPoint(prev)
+	nowPoint, _ := b.catchPoint(b.state)
+	_, _, wasUp := b.tower.decompose(wasPoint, prevElapsed)
+	_, _, nowUp := b.tower.decompose(nowPoint, b.elapsed)
+	h := b.tower.ArmHeight
 
 	// Ближайший подход — на случай, если плоскость так и не будет пересечена
 	// (ступень зависла выше, разрушилась, ушла в сторону). Тогда промах по
@@ -300,8 +383,19 @@ func (b *Booster) updateCatch(prev VehicleState, prevElapsed float64) {
 	// состояния стоит пары преобразований координат, а «ближайший подход»
 	// с восьмидесяти километров — это просто текущая высота, никому не
 	// нужная.
-	if nowUp < h+catchWatchAltitude && (!b.catch.Valid || nowUp < b.catch.Up) {
+	nowReferenceUp := nowUp - b.tower.LugHeight
+	if nowReferenceUp < b.tower.CatchHeight+catchWatchAltitude &&
+		(!b.catch.Valid || nowReferenceUp < b.catch.Up) {
 		b.recordCatch(b.state, b.elapsed, false)
+	}
+
+	// Контакт проверяется по всему корпусу, а не только по идеальной точке
+	// цапф. Это ловит удар наклонённого корпуса о балку и не позволяет
+	// перескочить тонкую руку за один шаг интегратора.
+	if at, atElapsed, hit := b.sweptArmImpact(prev, prevElapsed); hit {
+		b.recordCatch(at, atElapsed, false)
+		b.impactTower(at)
+		return
 	}
 
 	if !(wasUp > h && nowUp <= h) {
@@ -321,7 +415,100 @@ func (b *Booster) updateCatch(prev VehicleState, prevElapsed float64) {
 
 	if b.catch.Success {
 		b.captureByTower(at)
+	} else if b.tower.armContact(b.catch) {
+		b.impactTower(at)
 	}
+}
+
+// catchPoint возвращает положение и скорость узла захвата у верхней части
+// бустера. Скорость включает ω×r: при наклоне или вращении цапфа движется не
+// так же, как опорная точка у среза сопел.
+func (b *Booster) catchPoint(st VehicleState) (physics.Vec3, physics.Vec3) {
+	forward := b.attitude.Orientation.Rotate(physics.Vec3{X: 1}).Unit()
+	offset := forward.Scale(b.tower.LugHeight)
+	omega := b.attitude.Orientation.Rotate(b.attitude.Omega)
+	return st.Position.Add(offset), st.Velocity.Add(omega.Cross(offset))
+}
+
+// segmentIntersectsBox проверяет пересечение отрезка с AABB методом slabs.
+func segmentIntersectsBox(a, c, lo, hi physics.Vec3) bool {
+	d := c.Sub(a)
+	t0, t1 := 0.0, 1.0
+	for _, axis := range []struct{ p, v, min, max float64 }{
+		{a.X, d.X, lo.X, hi.X},
+		{a.Y, d.Y, lo.Y, hi.Y},
+		{a.Z, d.Z, lo.Z, hi.Z},
+	} {
+		if math.Abs(axis.v) < 1e-12 {
+			if axis.p < axis.min || axis.p > axis.max {
+				return false
+			}
+			continue
+		}
+		near, far := (axis.min-axis.p)/axis.v, (axis.max-axis.p)/axis.v
+		if near > far {
+			near, far = far, near
+		}
+		t0 = math.Max(t0, near)
+		t1 = math.Min(t1, far)
+		if t0 > t1 {
+			return false
+		}
+	}
+	return true
+}
+
+// intersectsArms аппроксимирует корпус капсулой: ось от среза сопел до носа
+// и радиус корпуса. Для пересечения AABB руки расширяется на этот радиус.
+func (b *Booster) intersectsArms(st VehicleState, at float64) bool {
+	forward := b.attitude.Orientation.Rotate(physics.Vec3{X: 1}).Unit()
+	nose := st.Position.Add(forward.Scale(b.Config.FirstStageLength))
+	na, nc, nz := b.tower.decompose(st.Position, at)
+	fa, fc, fz := b.tower.decompose(nose, at)
+	a := physics.Vec3{X: na, Y: nc, Z: nz}
+	c := physics.Vec3{X: fa, Y: fc, Z: fz}
+
+	gap := b.towerArmGap
+	if gap <= 0 {
+		gap = b.tower.ArmOpenGap
+	}
+	r := b.tower.BodyRadius
+	x0 := b.tower.TowerWidth / 2
+	x1 := x0 + b.tower.ArmLength
+	z0 := b.tower.ArmHeight - b.tower.ArmThickness/2
+	z1 := b.tower.ArmHeight + b.tower.ArmThickness/2
+	for _, side := range []float64{-1, 1} {
+		centre := b.towerArmAcross + side*(gap/2+b.tower.ArmWidth/2)
+		y0, y1 := centre-b.tower.ArmWidth/2, centre+b.tower.ArmWidth/2
+		lo := physics.Vec3{X: x0 - r, Y: y0 - r, Z: z0 - r}
+		hi := physics.Vec3{X: x1 + r, Y: y1 + r, Z: z1 + r}
+		if segmentIntersectsBox(a, c, lo, hi) {
+			return true
+		}
+	}
+	return false
+}
+
+// sweptArmImpact дробит только проверку контакта, не динамику полёта. Поэтому
+// быстрый корпус не может оказаться по разные стороны трёхметровой балки в
+// соседних кадрах и пройти сквозь неё незамеченным.
+func (b *Booster) sweptArmImpact(prev VehicleState, prevElapsed float64) (VehicleState, float64, bool) {
+	distance := b.state.Position.Sub(prev.Position).Norm()
+	steps := int(math.Ceil(distance / math.Max(b.tower.BodyRadius/2, 1)))
+	steps = int(physics.Clamp(float64(steps), 1, 32))
+	for i := 0; i <= steps; i++ {
+		f := float64(i) / float64(steps)
+		st := VehicleState{
+			Position: prev.Position.Add(b.state.Position.Sub(prev.Position).Scale(f)),
+			Velocity: prev.Velocity.Add(b.state.Velocity.Sub(prev.Velocity).Scale(f)),
+			FuelMass: prev.FuelMass + (b.state.FuelMass-prev.FuelMass)*f,
+		}
+		at := prevElapsed + (b.elapsed-prevElapsed)*f
+		if b.intersectsArms(st, at) {
+			return st, at, true
+		}
+	}
+	return VehicleState{}, 0, false
 }
 
 // captureByTower останавливает ступень в руках башни.
@@ -332,26 +519,51 @@ func (b *Booster) updateCatch(prev VehicleState, prevElapsed float64) {
 // переносной (вместе с Землёй), а не к нулю в инерциальных осях, где
 // «неподвижно» означало бы падение.
 func (b *Booster) captureByTower(at VehicleState) {
+	b.catch.Contact = true
 	b.state.Position = at.Position
 	b.state.Velocity = physics.CorotatingVelocity(at.Position)
 	b.phase = BoosterCaught
 	b.propulsion.StopAll()
 	b.freezePosition()
 
+	relAcross := b.catch.Across - b.catch.ArmAcross
 	log.Printf("🤝 Бустер пойман башней на T+%.1f с: промах %.1f м "+
-		"(вдоль %.1f, поперёк %.1f), снижение %.1f м/с, снос %.1f м/с, "+
+		"(вдоль %.1f, поперёк рук %.1f), снижение %.1f м/с, снос %.1f м/с, "+
 		"наклон %.1f°, вращение %.1f°/с",
-		b.elapsed, math.Hypot(b.catch.Along-b.tower.ArmReach, b.catch.Across),
-		b.catch.Along-b.tower.ArmReach, b.catch.Across,
+		b.elapsed, math.Hypot(b.catch.Along-b.tower.ArmReach, relAcross),
+		b.catch.Along-b.tower.ArmReach, relAcross,
 		b.catch.Vertical, b.catch.Horizontal, b.catch.Tilt, b.catch.AngularRate)
+}
+
+// impactTower terminates propulsion at the first physical contact with a
+// chopstick. The structural collision itself is not resolved as deformable
+// mechanics; the vehicle is frozen at contact and marked destroyed instead of
+// being allowed to tunnel through the solid tower geometry.
+func (b *Booster) impactTower(at VehicleState) {
+	b.catch.Contact = true
+	b.catch.Impact = true
+	b.state.Position = at.Position
+	b.state.Velocity = physics.CorotatingVelocity(at.Position)
+	b.phase = BoosterDestroyed
+	b.propulsion.StopAll()
+	b.freezePosition()
+
+	relAcross := b.catch.Across - b.catch.ArmAcross
+	log.Printf("💥 Бустер ударился о руки башни на T+%.1f с: промах %.1f м "+
+		"(вдоль %.1f, поперёк рук %.1f; корпус %.1f, руки %.1f м), снижение %.1f м/с, снос %.1f м/с",
+		b.elapsed, math.Hypot(b.catch.Along-b.tower.ArmReach, relAcross),
+		b.catch.Along-b.tower.ArmReach, relAcross, b.catch.Across, b.catch.ArmAcross,
+		b.catch.Vertical, b.catch.Horizontal)
 }
 
 // recordCatch снимает состояние в точке сравнения.
 func (b *Booster) recordCatch(st VehicleState, at float64, crossed bool) {
-	along, across, up := b.tower.decompose(st.Position, at)
+	point, pointVelocity := b.catchPoint(st)
+	along, across, lugUp := b.tower.decompose(point, at)
+	up := lugUp - b.tower.LugHeight
 
-	frame := physics.NewLocalFrame(st.Position)
-	ground := st.Velocity.Sub(physics.CorotatingVelocity(st.Position))
+	frame := physics.NewLocalFrame(point)
+	ground := pointVelocity.Sub(physics.CorotatingVelocity(point))
 	vertical := -ground.Dot(frame.Up)
 	horizontal := ground.Sub(frame.Up.Scale(ground.Dot(frame.Up))).Norm()
 
@@ -372,6 +584,9 @@ func (b *Booster) recordCatch(st VehicleState, at float64, crossed bool) {
 		Horizontal:  horizontal,
 		Tilt:        tilt,
 		AngularRate: b.attitude.Omega.Norm() * physics.RadToDeg,
+		ArmAcross:   b.towerArmAcross,
+		ArmVelocity: b.towerArmVelocity,
+		ArmGap:      b.towerArmGap,
 		Downrange:   downrange,
 		Crossrange:  crossrange,
 	}
@@ -388,6 +603,7 @@ func (b *Booster) recordCatch(st VehicleState, at float64, crossed bool) {
 // отсутствия удара о руку.
 func (t CatchTower) caught(p catchPass) bool {
 	tAlong, tAcross, tUp := t.Target()
+	tAcross = p.ArmAcross
 
 	if math.Abs(p.Along-tAlong) > t.CorridorAlong {
 		return false
@@ -411,6 +627,28 @@ func (t CatchTower) caught(p catchPass) bool {
 		return false
 	}
 	return true
+}
+
+// armContact reports physical overlap with either arm or a reachable closure
+// on the catch fittings. The arms span a finite interval along their length;
+// outside it the booster genuinely misses the tower and keeps falling.
+func (t CatchTower) armContact(p catchPass) bool {
+	if !p.Crossed {
+		return false
+	}
+	w := t.TowerWidth / 2
+	armMin := w - t.BodyRadius
+	armMax := w + t.ArmLength + t.BodyRadius
+	if p.Along < armMin || p.Along > armMax {
+		return false
+	}
+	// Inside the open gap the arms can close onto the catch fittings. Outside
+	// it, body-radius overlap with the inner edge is already a direct strike.
+	gap := p.ArmGap
+	if gap <= 0 {
+		gap = t.ArmGap
+	}
+	return math.Abs(p.Across-p.ArmAcross) <= gap/2+t.BodyRadius
 }
 
 // -----------------------------------------------------------------------------
@@ -445,11 +683,16 @@ type CatchTelemetry struct {
 	HorizontalVelocity Float `json:"catchHorizontalVelocity"`
 	Tilt               Float `json:"catchTilt"`
 	AngularRate        Float `json:"catchAngularRate"`
+	ArmAcross          Float `json:"armAcross"`
+	ArmVelocity        Float `json:"armVelocity"`
+	ArmGap             Float `json:"armGapCurrent"`
 
 	// Crossed — плоскость захвата пересечена сверху вниз. Пока false,
 	// числа выше описывают ближайший подход, а не проход зоны.
 	Crossed bool `json:"catchCrossed"`
 	Success bool `json:"catchSuccess"`
+	Contact bool `json:"catchContact"`
+	Impact  bool `json:"catchImpact"`
 }
 
 // catchTelemetry собирает телеметрию захвата.
@@ -465,10 +708,15 @@ func catchTelemetry(t CatchTower, p catchPass) CatchTelemetry {
 		HorizontalVelocity: Float(math.NaN()),
 		Tilt:               Float(math.NaN()),
 		AngularRate:        Float(math.NaN()),
+		ArmAcross:          Float(p.ArmAcross),
+		ArmVelocity:        Float(p.ArmVelocity),
+		ArmGap:             Float(p.ArmGap),
 	}
 	if !p.Valid {
 		return out
 	}
+	ty = p.ArmAcross
+	out.TargetY = ty
 
 	dx, dy, dz := p.Along-tx, p.Across-ty, p.Up-tz
 	out.ActualX, out.ActualY, out.ActualZ = Float(p.Along), Float(p.Across), Float(p.Up)
@@ -480,7 +728,12 @@ func catchTelemetry(t CatchTower, p catchPass) CatchTelemetry {
 	out.HorizontalVelocity = Float(p.Horizontal)
 	out.Tilt = Float(p.Tilt)
 	out.AngularRate = Float(p.AngularRate)
+	out.ArmAcross = Float(p.ArmAcross)
+	out.ArmVelocity = Float(p.ArmVelocity)
+	out.ArmGap = Float(p.ArmGap)
 	out.Crossed = p.Crossed
 	out.Success = p.Success
+	out.Contact = p.Contact
+	out.Impact = p.Impact
 	return out
 }

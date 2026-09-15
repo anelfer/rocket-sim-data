@@ -214,12 +214,12 @@ func RecordTrajectory(cfg vehicle.Config, seed int64, opt TrajectoryOptions) *Tr
 		t := sim.elapsed
 
 		nav := sim.navState()
-		shipPoint := trajectoryPointOf(t, sim.state.Position, sim.state.Velocity,
+		shipPoint := trajectoryPointOf(t, t, sim.state.Position, sim.state.Velocity,
 			nav.Phase.String(), landing)
 		ship.observe(t, shipPoint, opt.Sample, run, "Корабль")
 
-		if b := sim.detachedBooster(); b != nil {
-			bp := trajectoryPointOf(t, b.state.Position, b.state.Velocity,
+		if b := sim.detachedBooster(); b != nil && !booster.done {
+			bp := trajectoryPointOf(t, b.reportElapsed(t), b.state.Position, b.state.Velocity,
 				b.phase.String(), landing)
 			first := len(booster.points) == 0
 			booster.observe(t, bp, opt.Sample, run, "Бустер")
@@ -235,6 +235,9 @@ func RecordTrajectory(cfg vehicle.Config, seed int64, opt TrajectoryOptions) *Tr
 				flipSeen = true
 				run.addEvent(booster, "booster", "flip",
 					"Разворот завершён, начат разворотный импульс", b.boostbackBurnStart)
+			}
+			if b.phase == BoosterCaught || b.phase == BoosterDestroyed {
+				booster.done = true
 			}
 		}
 
@@ -391,11 +394,11 @@ func phaseEventKind(phase string) string {
 }
 
 // trajectoryPointOf собирает отсчёт из состояния тела.
-func trajectoryPointOf(t float64, positionECI, velocityECI physics.Vec3,
+func trajectoryPointOf(t, stateAt float64, positionECI, velocityECI physics.Vec3,
 	phase string, target physics.Geodetic) TrajectoryPoint {
 
-	geo := physics.ECIToGeodetic(positionECI, t)
-	ecef := physics.ECIToECEF(positionECI, t)
+	geo := physics.ECIToGeodetic(positionECI, stateAt)
+	ecef := physics.ECIToECEF(positionECI, stateAt)
 
 	up := positionECI.Unit()
 	ground := velocityECI.Sub(physics.CorotatingVelocity(positionECI))

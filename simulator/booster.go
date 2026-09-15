@@ -547,7 +547,8 @@ type Booster struct {
 	elapsed float64
 
 	// toppleTilt — накопленный угол завала после приводнения, градусы.
-	toppleTilt float64
+	toppleTilt      float64
+	toppleDirection physics.Vec3
 
 	// splashSpeed — вертикальная скорость в момент касания воды, м/с.
 	splashSpeed float64
@@ -681,10 +682,18 @@ type Booster struct {
 	plan landingPlan
 
 	// tower, catch — башня-ловушка и то, что произошло на высоте захвата
-	// (см. catch_tower.go). Наведение их не читает: пока это диагностика
-	// прицеливания относительно зоны захвата, а не новая цель.
+	// (см. catch_tower.go). Терминальное наведение использует центр зоны,
+	// а наземная каретка отдельно компенсирует небольшой остаточный уход.
 	tower CatchTower
 	catch catchPass
+
+	// towerArmAcross/towerArmVelocity are the lateral position and velocity
+	// of the centre of the chopstick gap in tower coordinates. The ground
+	// system tracks the descending vehicle within explicit travel, speed and
+	// acceleration limits; the booster still aims at the nominal centre.
+	towerArmAcross   float64
+	towerArmVelocity float64
+	towerArmGap      float64
 
 	// frozenElapsed — модельное время, на котором состояние ступени перестало
 	// интегрироваться (приводнение или разрушение). NaN, пока она летит.
@@ -772,6 +781,7 @@ func newBoosterForBody(cfg vehicle.Config, body *flightBody, elapsed float64,
 		coastLeanAuthority:         math.NaN(),
 		coastLeanApplied:           math.NaN(),
 		boostbackBurnStart:         math.NaN(),
+		towerArmGap:                catchArmOpenGap,
 		tower:                      newCatchTower(cfg),
 	}
 
@@ -2567,6 +2577,7 @@ func (b *Booster) Step(dt float64, elapsed float64, wind env.WindModel, densityF
 	// Прохождение плоскости захвата — по тому же свежему состоянию и ДО
 	// проверки касания: башня стоит выше воды, и момент истины наступает
 	// раньше, чем полёт заканчивается.
+	b.updateTowerArms(prevState, prevElapsed, dt)
 	b.updateCatch(prevState, prevElapsed)
 
 	b.checkSplashdown()
@@ -4305,8 +4316,27 @@ func (b *Booster) checkSplashdown() {
 	horizontal := groundVelocity.Sub(up.Scale(groundVelocity.Dot(up)))
 	b.splashHorizontalSpeed = horizontal.Norm()
 	b.splashTotalSpeed = math.Hypot(b.splashHorizontalSpeed, descent)
+	if horizontal.Norm() > 1e-6 {
+		b.toppleDirection = horizontal.Unit()
+	} else {
+		forward := b.attitude.Orientation.Rotate(physics.Vec3{X: 1})
+		lean := forward.Sub(up.Scale(forward.Dot(up)))
+		if lean.Norm() > 1e-6 {
+			b.toppleDirection = lean.Unit()
+		} else {
+			b.toppleDirection = physics.NewLocalFrame(b.state.Position).East
+		}
+	}
+	forward := b.attitude.Orientation.Rotate(physics.Vec3{X: 1}).Unit()
+	b.toppleTilt = math.Acos(physics.Clamp(forward.Dot(up), -1, 1)) * physics.RadToDeg
+	b.toppleTilt = physics.Clamp(b.toppleTilt, 0, 90)
 
 	b.phase = BoosterSplashdown
+	// Контактная точка не может оставаться под поверхностью после шага RK4.
+	// Сохраняем измеренную ударную скорость выше, затем ставим срез сопел на
+	// поверхность и гасим поступательное движение опорной реакцией.
+	b.state.Position = up.Scale(physics.EarthRadius)
+	b.state.Velocity = physics.CorotatingVelocity(b.state.Position)
 	b.freezePosition()
 	b.propulsion.StopAll()
 
@@ -4346,7 +4376,7 @@ func (b *Booster) advanceTopple(dt float64) {
 
 	const (
 		rate  = 0.55 // угловая скорость завала, рад/с
-		limit = 85.0 // до разрушения, градусы
+		limit = 90.0 // корпус лёг на бок, градусы
 	)
 
 	if b.toppleTilt >= limit {
@@ -4357,21 +4387,24 @@ func (b *Booster) advanceTopple(dt float64) {
 		a.Omega = physics.Vec3{}
 		return
 	}
-	b.toppleTilt += rate * physics.RadToDeg * dt
-
 	up := b.state.Position.Unit()
-	forward := a.Orientation.Rotate(physics.Vec3{X: 1})
-	lean := forward.Sub(up.Scale(forward.Dot(up)))
-
-	var omega physics.Vec3
-	if n := lean.Norm(); n > 1e-6 {
-		hinge := up.Cross(lean.Scale(1 / n))
-		omega = a.Orientation.RotateInverse(hinge.Scale(rate))
+	b.toppleTilt = math.Min(limit, b.toppleTilt+rate*physics.RadToDeg*dt)
+	dir := b.toppleDirection.Sub(up.Scale(b.toppleDirection.Dot(up)))
+	if dir.Norm() < 1e-6 {
+		dir = physics.NewLocalFrame(b.state.Position).East
 	}
-	a.Omega = omega
+	dir = dir.Unit()
+	theta := b.toppleTilt * physics.DegToRad
+	forward := up.Scale(math.Cos(theta)).Add(dir.Scale(math.Sin(theta))).Unit()
+	q, _ := physics.AimBasis(forward, a.Orientation.Rotate(physics.Vec3{Y: 1}))
+	a.Orientation = q
+	a.Omega = physics.Vec3{}
 
-	q := a.Orientation.Add(a.Orientation.Derivative(a.Omega).Scale(dt))
-	a.Orientation = q.Normalized()
+	// При падении ось нижнего торца поднимается на R·sin(theta): нижняя
+	// образующая цилиндра остаётся на поверхности вместо ухода сквозь неё.
+	clearance := b.tower.BodyRadius * math.Sin(theta)
+	b.state.Position = up.Scale(physics.EarthRadius + clearance)
+	b.state.Velocity = physics.CorotatingVelocity(b.state.Position)
 }
 
 // updateAttitude продвигает угловое движение бустера на шаг — то же
