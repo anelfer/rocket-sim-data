@@ -74,7 +74,9 @@
 .sw { width: 16px; height: 3px; border-radius: 2px; display: inline-block; }
 .sw-ship      { background: #4a9edd; }
 .sw-booster   { background: #d9a441; }
+.sw-boostback-flip { background: #ef8a4d; height: 5px; }
 .sw-boostback { background: #d9534f; height: 5px; }
+.sw-boostback-descent { background: #b66ad8; height: 5px; }
 .sw-pad       { background: #4ea87a; height: 10px; width: 10px; border-radius: 50%; }
 
 .traj-empty {

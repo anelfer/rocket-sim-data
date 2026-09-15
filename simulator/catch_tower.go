@@ -239,6 +239,56 @@ func (t CatchTower) Target() (along, across, up float64) {
 	return t.ArmReach, 0, t.CatchHeight
 }
 
+// trackedTarget переводит ограниченный ход каретки из метров дуги в точку
+// на окружности вокруг башни. Chopsticks не переносятся параллельно в воздухе:
+// обе балки поворачиваются на своих шарнирах, а центр просвета движется по
+// радиусу ArmReach.
+func (t CatchTower) trackedTarget(arc float64) (along, across float64) {
+	if t.ArmReach <= 0 {
+		return 0, 0
+	}
+	angle := arc / t.ArmReach
+	return t.ArmReach * math.Cos(angle), t.ArmReach * math.Sin(angle)
+}
+
+type towerArmGeometry struct {
+	pivot     physics.Vec3
+	direction physics.Vec3
+	normal    physics.Vec3
+	target    physics.Vec3
+}
+
+// armGeometry строит одну руку в горизонтальной плоскости башни. Шарнир
+// закреплён на углу каретки, а балка проходит через требуемую сторону просвета
+// на радиусе захвата. Изменение gap поэтому меняет угол балки, а armAcross
+// совместно поворачивает обе руки вокруг башни.
+func (t CatchTower) armGeometry(side, armAcross, gap float64) towerArmGeometry {
+	if gap <= 0 {
+		gap = t.ArmOpenGap
+	}
+	angle := 0.0
+	if t.ArmReach > 0 {
+		angle = armAcross / t.ArmReach
+	}
+	radial := physics.Vec3{X: math.Cos(angle), Y: math.Sin(angle)}
+	tangent := physics.Vec3{X: -radial.Y, Y: radial.X}
+	center := radial.Scale(t.ArmReach)
+	target := center.Add(tangent.Scale(side * (gap/2 + t.ArmWidth/2)))
+	target.Z = t.ArmHeight
+
+	w := t.TowerWidth / 2
+	pivot := physics.Vec3{X: w, Y: side * w, Z: t.ArmHeight}
+	direction := target.Sub(pivot)
+	direction.Z = 0
+	if direction.Norm() < 1e-9 {
+		direction = radial
+	} else {
+		direction = direction.Unit()
+	}
+	normal := physics.Vec3{X: -direction.Y, Y: direction.X}
+	return towerArmGeometry{pivot: pivot, direction: direction, normal: normal, target: target}
+}
+
 // TargetECEF returns the centre of the catch envelope in the rotating Earth
 // frame. Terminal navigation measures the vehicle relative to this point.
 func (t CatchTower) TargetECEF() physics.Vec3 {
@@ -324,7 +374,7 @@ func (b *Booster) updateTowerArms(prev VehicleState, prevElapsed, dt float64) {
 	}
 
 	target := 0.0
-	_, across, up := b.tower.decompose(b.state.Position, b.elapsed)
+	along, across, up := b.tower.decompose(b.state.Position, b.elapsed)
 	groundECI := b.state.Velocity.Sub(physics.CorotatingVelocity(b.state.Position))
 	groundECEF := physics.ECIToECEF(groundECI, b.elapsed)
 	descending := groundECEF.Dot(b.tower.up) < 0
@@ -337,11 +387,17 @@ func (b *Booster) updateTowerArms(prev VehicleState, prevElapsed, dt float64) {
 		prevGroundECI := prev.Velocity.Sub(physics.CorotatingVelocity(prev.Position))
 		prevGroundECEF := physics.ECIToECEF(prevGroundECI, prevElapsed)
 		acrossAccel := physics.Clamp((acrossVelocity-prevGroundECEF.Dot(b.tower.across))/dt, -10, 10)
+		alongVelocity := groundECEF.Dot(b.tower.along)
+		alongAccel := physics.Clamp((alongVelocity-prevGroundECEF.Dot(b.tower.along))/dt, -10, 10)
 		descent := math.Max(-groundECEF.Dot(b.tower.up), 1)
 		timeToPlane := physics.Clamp((up-b.tower.CatchHeight)/descent, 0, 20)
 		interceptAcross := across + acrossVelocity*timeToPlane +
 			0.5*acrossAccel*timeToPlane*timeToPlane
-		target = physics.Clamp(interceptAcross, -b.tower.ArmTrackRange, b.tower.ArmTrackRange)
+		interceptAlong := along + alongVelocity*timeToPlane +
+			0.5*alongAccel*timeToPlane*timeToPlane
+		angle := math.Atan2(interceptAcross, math.Max(interceptAlong, 1))
+		target = physics.Clamp(angle*b.tower.ArmReach,
+			-b.tower.ArmTrackRange, b.tower.ArmTrackRange)
 	}
 
 	const bandwidth = 0.8
@@ -459,7 +515,9 @@ func segmentIntersectsBox(a, c, lo, hi physics.Vec3) bool {
 }
 
 // intersectsArms аппроксимирует корпус капсулой: ось от среза сопел до носа
-// и радиус корпуса. Для пересечения AABB руки расширяется на этот радиус.
+// и радиус корпуса. Каждая балка проверяется в собственной системе координат,
+// повернутой вокруг реального шарнира; геометрия столкновения и рисунок башни
+// поэтому используют одно и то же угловое раскрытие.
 func (b *Booster) intersectsArms(st VehicleState, at float64) bool {
 	forward := b.attitude.Orientation.Rotate(physics.Vec3{X: 1}).Unit()
 	nose := st.Position.Add(forward.Scale(b.Config.FirstStageLength))
@@ -473,16 +531,27 @@ func (b *Booster) intersectsArms(st VehicleState, at float64) bool {
 		gap = b.tower.ArmOpenGap
 	}
 	r := b.tower.BodyRadius
-	x0 := b.tower.TowerWidth / 2
-	x1 := x0 + b.tower.ArmLength
-	z0 := b.tower.ArmHeight - b.tower.ArmThickness/2
-	z1 := b.tower.ArmHeight + b.tower.ArmThickness/2
 	for _, side := range []float64{-1, 1} {
-		centre := b.towerArmAcross + side*(gap/2+b.tower.ArmWidth/2)
-		y0, y1 := centre-b.tower.ArmWidth/2, centre+b.tower.ArmWidth/2
-		lo := physics.Vec3{X: x0 - r, Y: y0 - r, Z: z0 - r}
-		hi := physics.Vec3{X: x1 + r, Y: y1 + r, Z: z1 + r}
-		if segmentIntersectsBox(a, c, lo, hi) {
+		arm := b.tower.armGeometry(side, b.towerArmAcross, gap)
+		toArm := func(p physics.Vec3) physics.Vec3 {
+			d := p.Sub(arm.pivot)
+			return physics.Vec3{
+				X: d.Dot(arm.direction),
+				Y: d.Dot(arm.normal),
+				Z: d.Z,
+			}
+		}
+		lo := physics.Vec3{
+			X: -r,
+			Y: -b.tower.ArmWidth/2 - r,
+			Z: -b.tower.ArmThickness/2 - r,
+		}
+		hi := physics.Vec3{
+			X: b.tower.ArmLength + r,
+			Y: b.tower.ArmWidth/2 + r,
+			Z: b.tower.ArmThickness/2 + r,
+		}
+		if segmentIntersectsBox(toArm(a), toArm(c), lo, hi) {
 			return true
 		}
 	}
@@ -526,12 +595,13 @@ func (b *Booster) captureByTower(at VehicleState) {
 	b.propulsion.StopAll()
 	b.freezePosition()
 
-	relAcross := b.catch.Across - b.catch.ArmAcross
+	targetAlong, targetAcross := b.tower.trackedTarget(b.catch.ArmAcross)
+	relAcross := b.catch.Across - targetAcross
 	log.Printf("🤝 Бустер пойман башней на T+%.1f с: промах %.1f м "+
 		"(вдоль %.1f, поперёк рук %.1f), снижение %.1f м/с, снос %.1f м/с, "+
 		"наклон %.1f°, вращение %.1f°/с",
-		b.elapsed, math.Hypot(b.catch.Along-b.tower.ArmReach, relAcross),
-		b.catch.Along-b.tower.ArmReach, relAcross,
+		b.elapsed, math.Hypot(b.catch.Along-targetAlong, relAcross),
+		b.catch.Along-targetAlong, relAcross,
 		b.catch.Vertical, b.catch.Horizontal, b.catch.Tilt, b.catch.AngularRate)
 }
 
@@ -548,11 +618,12 @@ func (b *Booster) impactTower(at VehicleState) {
 	b.propulsion.StopAll()
 	b.freezePosition()
 
-	relAcross := b.catch.Across - b.catch.ArmAcross
+	targetAlong, targetAcross := b.tower.trackedTarget(b.catch.ArmAcross)
+	relAcross := b.catch.Across - targetAcross
 	log.Printf("💥 Бустер ударился о руки башни на T+%.1f с: промах %.1f м "+
 		"(вдоль %.1f, поперёк рук %.1f; корпус %.1f, руки %.1f м), снижение %.1f м/с, снос %.1f м/с",
-		b.elapsed, math.Hypot(b.catch.Along-b.tower.ArmReach, relAcross),
-		b.catch.Along-b.tower.ArmReach, relAcross, b.catch.Across, b.catch.ArmAcross,
+		b.elapsed, math.Hypot(b.catch.Along-targetAlong, relAcross),
+		b.catch.Along-targetAlong, relAcross, b.catch.Across, targetAcross,
 		b.catch.Vertical, b.catch.Horizontal)
 }
 
@@ -602,8 +673,15 @@ func (b *Booster) recordCatch(st VehicleState, at float64, crossed bool) {
 // помещается. Проверяются оба: первый — качество наведения, второй — сам факт
 // отсутствия удара о руку.
 func (t CatchTower) caught(p catchPass) bool {
-	tAlong, tAcross, tUp := t.Target()
-	tAcross = p.ArmAcross
+	_, _, tUp := t.Target()
+	tAlong, tAcross := t.trackedTarget(p.ArmAcross)
+	gap := p.ArmGap
+	if gap <= 0 {
+		gap = t.ArmGap
+	}
+	if gap > t.ArmGap+0.5 {
+		return false
+	}
 
 	if math.Abs(p.Along-tAlong) > t.CorridorAlong {
 		return false
@@ -611,7 +689,7 @@ func (t CatchTower) caught(p catchPass) bool {
 	if math.Abs(p.Across-tAcross) > t.CorridorAcross {
 		return false
 	}
-	if math.Abs(p.Across-tAcross) > t.ArmGap/2-t.BodyRadius {
+	if math.Abs(p.Across-tAcross) > gap/2-t.BodyRadius {
 		return false
 	}
 	if math.Abs(p.Up-tUp) > t.CatchWindow {
@@ -636,19 +714,33 @@ func (t CatchTower) armContact(p catchPass) bool {
 	if !p.Crossed {
 		return false
 	}
-	w := t.TowerWidth / 2
-	armMin := w - t.BodyRadius
-	armMax := w + t.ArmLength + t.BodyRadius
-	if p.Along < armMin || p.Along > armMax {
-		return false
-	}
-	// Inside the open gap the arms can close onto the catch fittings. Outside
-	// it, body-radius overlap with the inner edge is already a direct strike.
 	gap := p.ArmGap
 	if gap <= 0 {
 		gap = t.ArmGap
 	}
-	return math.Abs(p.Across-p.ArmAcross) <= gap/2+t.BodyRadius
+	point := physics.Vec3{X: p.Along, Y: p.Across, Z: t.ArmHeight}
+	for _, side := range []float64{-1, 1} {
+		arm := t.armGeometry(side, p.ArmAcross, gap)
+		d := point.Sub(arm.pivot)
+		x := physics.Clamp(d.Dot(arm.direction), 0, t.ArmLength)
+		closest := arm.pivot.Add(arm.direction.Scale(x))
+		if point.Sub(closest).Norm() <= t.BodyRadius+t.ArmWidth/2 {
+			return true
+		}
+	}
+
+	// Центрированный быстрый проход касается не корпуса балки, а выносных
+	// узлов захвата под решётчатыми рулями.
+	targetAlong, targetAcross := t.trackedTarget(p.ArmAcross)
+	angle := 0.0
+	if t.ArmReach > 0 {
+		angle = p.ArmAcross / t.ArmReach
+	}
+	radial := physics.Vec3{X: math.Cos(angle), Y: math.Sin(angle)}
+	tangent := physics.Vec3{X: -radial.Y, Y: radial.X}
+	d := physics.Vec3{X: p.Along - targetAlong, Y: p.Across - targetAcross}
+	return math.Abs(d.Dot(radial)) <= t.CorridorAlong+t.BodyRadius &&
+		math.Abs(d.Dot(tangent)) <= gap/2+t.BodyRadius
 }
 
 // -----------------------------------------------------------------------------
@@ -715,8 +807,8 @@ func catchTelemetry(t CatchTower, p catchPass) CatchTelemetry {
 	if !p.Valid {
 		return out
 	}
-	ty = p.ArmAcross
-	out.TargetY = ty
+	tx, ty = t.trackedTarget(p.ArmAcross)
+	out.TargetX, out.TargetY = tx, ty
 
 	dx, dy, dz := p.Along-tx, p.Across-ty, p.Up-tz
 	out.ActualX, out.ActualY, out.ActualZ = Float(p.Along), Float(p.Across), Float(p.Up)

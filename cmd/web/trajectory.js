@@ -27,7 +27,9 @@ const EARTH_KM = 6371;          // подставляется из ответа 
 const COLORS = {
   ship:      '#4a9edd',
   booster:   '#d9a441',
+  boostbackFlip: '#ef8a4d',
   boostback: '#d9534f',
+  boostbackDescent: '#b66ad8',
   pad:       '#4ea87a',
   landing:   '#4ea87a',
   grid:      '#243044',
@@ -40,7 +42,7 @@ const EVENT_STYLE = {
   'liftoff':         { c: '#4ea87a', t: 'Старт' },
   'separation':      { c: '#e0e6ef', t: 'Разделение' },
   'second-stage':    { c: '#4a9edd', t: 'Вторая ступень' },
-  'boostback-start': { c: '#d9534f', t: 'Начало возврата' },
+  'boostback-start': { c: '#ef8a4d', t: 'Начало разворота бустера' },
   'flip':            { c: '#f07a5a', t: 'Начало рабочего boostback' },
   'boostback-end':   { c: '#d97ad9', t: 'Конец разворотного импульса' },
   'coast':           { c: '#7f8da0', t: 'Баллистика' },
@@ -430,10 +432,10 @@ function drawTrack(ctx, cam, w, h, R, pts, body, color, highlight) {
     const a = scr[i - 1], b = scr[i];
     if (!a || !b) continue;
 
-    const inHi = highlight && i >= highlight.from && i <= highlight.to;
+    const inHi = highlight && i >= highlight.phaseFrom && i <= highlight.to;
     const hidden = !a.vis || !b.vis;
 
-    ctx.strokeStyle = inHi ? COLORS.boostback : color;
+    ctx.strokeStyle = boostbackColor(pts, i, highlight, color);
     ctx.lineWidth = inHi ? 3.4 : 2;
     // Закрытая Землёй часть трассы не выбрасывается, а гасится: иначе
     // трасса просто обрывалась бы, и было бы непонятно, кончился полёт
@@ -447,8 +449,8 @@ function drawTrack(ctx, cam, w, h, R, pts, body, color, highlight) {
   ctx.globalAlpha = 1;
 }
 
-// boostbackRange возвращает диапазон точек бустера, попадающих на
-// разворотный импульс, — по событиям, а не по догадке о времени.
+// boostbackRange разделяет powered flip, рабочую часть до апогея и участок
+// после апогея по событиям и знаку вертикальной скорости.
 function boostbackRange() {
   if (!S.run) return null;
   let from = null, phaseStart = null, to = null;
@@ -461,7 +463,13 @@ function boostbackRange() {
   if (from === null) from = phaseStart;
   if (from === null) return null;
   if (to === null) to = S.run.booster.length - 1;
-  return { from, to };
+  return { phaseFrom: phaseStart === null ? from : phaseStart, from, to };
+}
+
+function boostbackColor(pts, i, range, fallback) {
+  if (!range || i < range.phaseFrom || i > range.to) return fallback;
+  if (i < range.from) return COLORS.boostbackFlip;
+  return pts[i].vz >= 0 ? COLORS.boostback : COLORS.boostbackDescent;
 }
 
 function drawSite(ctx, cam, w, h, R, site, label) {
@@ -592,7 +600,9 @@ function draw2d() {
 
   S.proj2 = [];
   plot2d(ctx, S.run.ship, 'ship', COLORS.ship, null, X, Y);
-  plot2d(ctx, S.run.booster, 'booster', COLORS.booster, boostbackRange(), X, Y);
+  const boostback = boostbackRange();
+  plot2d(ctx, S.run.booster, 'booster', COLORS.booster, boostback, X, Y);
+  drawBoostbackApex2d(ctx, S.run.booster, boostback, X, Y);
 
   ctx.fillStyle = COLORS.pad;
   ctx.beginPath(); ctx.arc(X(0), Y(0), 4, 0, 2 * Math.PI); ctx.fill();
@@ -641,8 +651,8 @@ function plot2d(ctx, pts, body, color, highlight, X, Y) {
   const m = S.map2;
   ctx.lineJoin = 'round';
   for (let i = 1; i < pts.length; i++) {
-    const inHi = highlight && i >= highlight.from && i <= highlight.to;
-    ctx.strokeStyle = inHi ? COLORS.boostback : color;
+    const inHi = highlight && i >= highlight.phaseFrom && i <= highlight.to;
+    ctx.strokeStyle = boostbackColor(pts, i, highlight, color);
     ctx.lineWidth = inHi ? 3 : 1.8;
     ctx.beginPath();
     ctx.moveTo(X(pts[i - 1].dr), Y(pts[i - 1].alt));
@@ -650,20 +660,20 @@ function plot2d(ctx, pts, body, color, highlight, X, Y) {
     ctx.stroke();
   }
   // Дальность до площадки сначала растёт, затем уменьшается, поэтому две
-  // ветви возврата могут лечь почти друг на друга. Стрелки только на рабочей
-  // части boostback показывают направление времени без изменения данных.
+  // ветви возврата могут лечь почти друг на друга. Стрелки на всём powered
+  // flip/boostback показывают направление времени без изменения данных.
   if (highlight && highlight.to > highlight.from) {
-    const from = Math.max(highlight.from + 5, 5);
+    const from = Math.max(highlight.phaseFrom + 5, 5);
     const to = Math.min(highlight.to, pts.length - 1);
     const stride = Math.max(7, Math.ceil((to - from) / 5));
     for (let i = from; i <= to; i += stride) {
-      const j = Math.max(highlight.from, i - 4);
+      const j = Math.max(highlight.phaseFrom, i - 4);
       const x = X(pts[i].dr), y = Y(pts[i].alt);
       const dx = x - X(pts[j].dr), dy = y - Y(pts[j].alt);
       if (Math.hypot(dx, dy) < 3) continue;
       const angle = Math.atan2(dy, dx);
       const size = 5;
-      ctx.fillStyle = COLORS.boostback;
+      ctx.fillStyle = boostbackColor(pts, i, highlight, COLORS.booster);
       ctx.beginPath();
       ctx.moveTo(x + Math.cos(angle) * size, y + Math.sin(angle) * size);
       ctx.lineTo(x + Math.cos(angle + 2.55) * size, y + Math.sin(angle + 2.55) * size);
@@ -680,6 +690,27 @@ function plot2d(ctx, pts, body, color, highlight, X, Y) {
     if (x < m.pad.l || x > m.w - m.pad.r || y < m.pad.t || y > m.h - m.pad.b) continue;
     S.proj2.push({ body, i, x, y });
   }
+}
+
+function drawBoostbackApex2d(ctx, pts, highlight, X, Y) {
+  if (!highlight || !pts || !pts.length) return;
+  let apex = Math.max(0, highlight.from);
+  const to = Math.min(highlight.to, pts.length - 1);
+  for (let i = apex + 1; i <= to; i++) {
+    if (pts[i].alt > pts[apex].alt) apex = i;
+  }
+  const p = pts[apex];
+  const x = X(p.dr), y = Y(p.alt);
+  ctx.fillStyle = '#f0d8ff';
+  ctx.beginPath();
+  ctx.arc(x, y, 4.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#6d3f80';
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+  ctx.fillStyle = '#d9b7e8';
+  ctx.font = '10px JetBrains Mono, monospace';
+  ctx.fillText(`апогей бустера · ${fmtTime(p.t)}`, x - 128, y - 9);
 }
 
 /* --------------------------------------------------------------------------

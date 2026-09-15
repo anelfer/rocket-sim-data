@@ -224,9 +224,8 @@ func RecordTrajectory(cfg vehicle.Config, seed int64, opt TrajectoryOptions) *Tr
 			first := len(booster.points) == 0
 			booster.observe(t, bp, opt.Sample, run, "Бустер")
 			if first && len(booster.points) > 0 {
-				// Появление бустера в модели И ЕСТЬ отделение: отдельной
-				// фазы для него нет, объект просто создаётся в этот такт
-				// (см. performStageSeparation).
+				// Бустер существует с начала полёта, но отдельной траекторией
+				// становится только после физического разделения связки.
 				run.addEvent(booster, "booster", "separation",
 					"Отделение первой ступени", t)
 			}
@@ -289,10 +288,9 @@ func RecordTrajectory(cfg vehicle.Config, seed int64, opt TrajectoryOptions) *Tr
 func (r *trajectoryRecorder) observe(t float64, p TrajectoryPoint, sample float64,
 	sink trajectoryEventSink, title string) {
 
-	// Первая точка тела — тоже событие: тело появилось в модели, и его
-	// начальная фаза уже что-то значит. Для бустера это и есть начало
-	// разворотного импульса (он создаётся сразу в фазе Boostback), и без
-	// этой ветки оно потерялось бы вовсе — не как «не нашли», а молча.
+	// Первая отдельно наблюдаемая точка тела — тоже событие. Для бустера
+	// это начало самостоятельного полёта в фазе Boostback; сам объект уже
+	// существовал в составе связки до разделения.
 	if r.lastPhase == "" {
 		r.points = append(r.points, p)
 		sink.addEvent(r, r.body, phaseEventKind(p.Phase), title+": "+p.Phase, t)

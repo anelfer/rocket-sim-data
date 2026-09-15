@@ -1522,6 +1522,55 @@ function boxFaces(faces, P, c, half, colour, extra) {
   }
 }
 
+/* Параллелепипед, повёрнутый в горизонтальной плоскости. Продольная ось
+   задаётся dir=[x,y]; поперечная получается поворотом на 90°. */
+function orientedBoxFaces(faces, P, c, half, dir, colour, extra) {
+  const [cx, cy, cz] = c;
+  const [hx, hy, hz] = half;
+  const n = Math.hypot(dir[0], dir[1]) || 1;
+  const ux = dir[0] / n, uy = dir[1] / n;
+  const vx = -uy, vy = ux;
+  const p = (sx, sy, sz) => P(
+    cx + hx * sx * ux + hy * sy * vx,
+    cy + hx * sx * uy + hy * sy * vy,
+    cz + hz * sz,
+  );
+  const quads = [
+    [[1, -1, -1], [1, 1, -1], [1, 1, 1], [1, -1, 1]],
+    [[-1, -1, -1], [-1, -1, 1], [-1, 1, 1], [-1, 1, -1]],
+    [[-1, 1, -1], [-1, 1, 1], [1, 1, 1], [1, 1, -1]],
+    [[-1, -1, -1], [1, -1, -1], [1, -1, 1], [-1, -1, 1]],
+    [[-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]],
+    [[-1, -1, -1], [-1, 1, -1], [1, 1, -1], [1, -1, -1]],
+  ];
+  for (const q of quads) {
+    faces.push(Object.assign({
+      p: q.map(s => p(s[0], s[1], s[2])), c: colour, twoSided: true,
+    }, extra || {}));
+  }
+}
+
+function trackedArmCentre(g, arc) {
+  const r = g.armReach || 1;
+  const a = arc / r;
+  return { x: r * Math.cos(a), y: r * Math.sin(a), a };
+}
+
+function catchArmGeometry(g, side, arc, gap) {
+  const w = g.towerWidth / 2;
+  const center = trackedArmCentre(g, arc);
+  const tangent = { x: -Math.sin(center.a), y: Math.cos(center.a) };
+  const offset = side * (gap / 2 + g.armWidth / 2);
+  const target = {
+    x: center.x + tangent.x * offset,
+    y: center.y + tangent.y * offset,
+  };
+  const pivot = { x: w, y: side * w };
+  const dx = target.x - pivot.x, dy = target.y - pivot.y;
+  const n = Math.hypot(dx, dy) || 1;
+  return { center, target, pivot, dir: [dx / n, dy / n] };
+}
+
 /* Плоский стержень фермы: отрезок от a до b, поднятый на ширину w. Один
    четырёхугольник на связь вместо шести — решётка из сотни коробок стоила бы
    дороже самого корпуса ракеты. */
@@ -1602,27 +1651,40 @@ function towerFaces(faces, t) {
   const renderedGap = Number.isFinite(catchState.armGapCurrent) && catchState.armGapCurrent > 0
     ? catchState.armGapCurrent
     : (g.armOpenGap || g.armGap);
-  const armMid = w + g.armLength / 2;
-  const side = renderedGap / 2 + g.armWidth / 2;
+  // Каретка охватывает грань фермы, поэтому шарниры визуально и физически
+  // принадлежат башне, а не висят рядом с ней.
+  boxFaces(faces, P, [w + 0.6, 0, g.armHeight],
+    [1.2, w + 1.2, 2.2], TOWER_DARK);
+
   for (const s of [1, -1]) {
-    boxFaces(faces, P, [armMid, armAcross + s * side, g.armHeight],
-      [g.armLength / 2, g.armWidth / 2, g.armThickness / 2], ARM_STEEL);
+    const arm = catchArmGeometry(g, s, armAcross, renderedGap);
+    const armMid = {
+      x: arm.pivot.x + arm.dir[0] * g.armLength / 2,
+      y: arm.pivot.y + arm.dir[1] * g.armLength / 2,
+    };
+    orientedBoxFaces(faces, P, [armMid.x, armMid.y, g.armHeight],
+      [g.armLength / 2, g.armWidth / 2, g.armThickness / 2],
+      arm.dir, ARM_STEEL);
     // Обойма на конце руки — по ней видно, где руки смыкаются.
-    boxFaces(faces, P, [g.armReach, armAcross + s * (renderedGap / 2 + 0.6), g.armHeight],
-      [3.0, 0.6, g.armThickness / 2 + 0.4], [190, 160, 90]);
+    orientedBoxFaces(faces, P, [arm.target.x, arm.target.y, g.armHeight],
+      [3.0, 0.6, g.armThickness / 2 + 0.4], arm.dir, [190, 160, 90]);
+    boxFaces(faces, P, [arm.pivot.x, arm.pivot.y, g.armHeight],
+      [1.5, 1.5, g.armThickness / 2 + 0.8], [105, 112, 124]);
   }
 
   // Коридор захвата: прозрачный объём от высоты опорной точки до рук —
   // канал, по которому корпус обязан пройти.
+  const tracked = trackedArmCentre(g, armAcross);
+  const radial = [Math.cos(tracked.a), Math.sin(tracked.a)];
   const chTop = g.armHeight + 6;
-  boxFaces(faces, P, [g.armReach, armAcross, (g.catchHeight + chTop) / 2],
+  orientedBoxFaces(faces, P, [tracked.x, tracked.y, (g.catchHeight + chTop) / 2],
     [g.corridorAlong, g.corridorAcross, (chTop - g.catchHeight) / 2],
-    [70, 190, 255], { glow: 0.10 });
+    radial, [70, 190, 255], { glow: 0.10 });
 
   // Само окно захвата — допуск на опорную точку корпуса.
-  boxFaces(faces, P, [g.armReach, armAcross, g.catchHeight],
+  orientedBoxFaces(faces, P, [tracked.x, tracked.y, g.catchHeight],
     [g.corridorAlong, g.corridorAcross, g.catchWindow],
-    [90, 255, 170], { glow: 0.22 });
+    radial, [90, 255, 170], { glow: 0.22 });
 }
 
 /* Разметка промаха поверх сцены: центр зоны, фактическая точка прохода
@@ -1640,7 +1702,8 @@ function drawCatch(ctx, cam, t) {
   const P = towerMapper(g, base);
   const c = t.catch || {};
   const armAcross = Number.isFinite(c.armAcross) ? c.armAcross : 0;
-  const centre = P(g.armReach, armAcross, g.catchHeight);
+  const tracked = trackedArmCentre(g, armAcross);
+  const centre = P(tracked.x, tracked.y, g.catchHeight);
 
   const mark = (p, colour, r) => {
     const s = project(p, cam);
@@ -1707,7 +1770,8 @@ function buildCatchCamera(t, w, h) {
 
   const P = towerMapper(g, base);
   const armAcross = t.catch && Number.isFinite(t.catch.armAcross) ? t.catch.armAcross : 0;
-  const centre = P(g.armReach, armAcross, g.catchHeight);
+  const tracked = trackedArmCentre(g, armAcross);
+  const centre = P(tracked.x, tracked.y, g.catchHeight);
   if (vLen(centre) > 1500) { leaveCatchCamera(); return null; }
 
   if (!S3.catchCam) {

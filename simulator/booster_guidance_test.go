@@ -47,7 +47,8 @@ func TestBoosterGuidanceConvergesAtCatchPlane(t *testing.T) {
 		t.Fatalf("booster never crossed the catch plane; phase=%s", b.phase)
 	}
 
-	miss := math.Hypot(b.catch.Along-b.tower.ArmReach, b.catch.Across-b.catch.ArmAcross)
+	targetAlong, targetAcross := b.tower.trackedTarget(b.catch.ArmAcross)
+	miss := math.Hypot(b.catch.Along-targetAlong, b.catch.Across-targetAcross)
 	if miss > 25 || b.catch.Vertical > 10 || b.catch.Horizontal > 10 ||
 		b.catch.Tilt > 10 || b.catch.AngularRate > 10 {
 		t.Fatalf("return did not converge: miss=%.2f m, vertical=%.2f m/s, "+

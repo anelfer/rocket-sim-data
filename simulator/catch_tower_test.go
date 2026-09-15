@@ -114,6 +114,34 @@ func TestMovingArmsTrimLateralCatchError(t *testing.T) {
 	}
 }
 
+func TestArmsOpenByPivotAndTrackOnTowerRadius(t *testing.T) {
+	tower := newCatchTower(vehicle.StarshipConfig())
+	closed := tower.armGeometry(1, 0, tower.ArmGap)
+	opened := tower.armGeometry(1, 0, tower.ArmOpenGap)
+	if opened.direction.Y <= closed.direction.Y {
+		t.Fatalf("открытая рука не отклонилась наружу: closed=%.4f, open=%.4f",
+			closed.direction.Y, opened.direction.Y)
+	}
+
+	arc := 4.0
+	x, y := tower.trackedTarget(arc)
+	if math.Abs(math.Hypot(x, y)-tower.ArmReach) > 1e-9 {
+		t.Fatalf("центр просвета ушёл с радиуса башни: r=%.6f вместо %.6f",
+			math.Hypot(x, y), tower.ArmReach)
+	}
+	if math.Abs(y-arc) > 0.02 {
+		t.Fatalf("малый дуговой ход %.2f м дал поперечное смещение %.3f м", arc, y)
+	}
+
+	for _, side := range []float64{-1, 1} {
+		arm := tower.armGeometry(side, arc, tower.ArmGap)
+		if math.Abs(arm.pivot.X-tower.TowerWidth/2) > 1e-9 ||
+			math.Abs(arm.pivot.Y-side*tower.TowerWidth/2) > 1e-9 {
+			t.Fatalf("рука %.0f не закреплена на каретке башни: %+v", side, arm.pivot)
+		}
+	}
+}
+
 func TestArmContactCoversFinitePhysicalReach(t *testing.T) {
 	tower := newCatchTower(vehicle.StarshipConfig())
 	_, _, tUp := tower.Target()
