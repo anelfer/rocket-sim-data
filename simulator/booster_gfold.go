@@ -375,7 +375,7 @@ func (b *Booster) gfoldVehicle(nav orbit.NavState, engines, nodes int,
 	// construction. Fuel contingency is checked by the outer landing plan.
 	wet := nav.Mass
 	if wet <= 0 {
-		wet = b.dryMass() + b.state.FuelMass
+		wet = b.dryMass() + b.sensedFuelMass
 	}
 
 	return gfold.Vehicle{
@@ -605,7 +605,7 @@ func (b *Booster) gfoldSolve(nav orbit.NavState, engines int, indices []int,
 
 	mass := nav.Mass
 	if mass <= 0 {
-		mass = b.dryMass() + b.state.FuelMass
+		mass = b.dryMass() + b.sensedFuelMass
 	}
 
 	// Опорная траектория для замораживания сопротивления и сил инерции.
@@ -913,7 +913,7 @@ func (b *Booster) gfoldDesiredThrust(nav orbit.NavState, dt float64) (physics.Ve
 		return physics.Vec3{}, false
 	}
 
-	mass := b.dryMass() + b.state.FuelMass
+	mass := b.dryMass() + b.sensedFuelMass
 	if mass <= 0 {
 		return physics.Vec3{}, false
 	}
@@ -1078,7 +1078,7 @@ func (b *Booster) gfoldIgnitionBand(nav orbit.NavState) (lo, hi float64, ok bool
 	if descent <= 0 {
 		return 0, 0, false
 	}
-	mass := b.dryMass() + b.state.FuelMass
+	mass := b.dryMass() + b.sensedFuelMass
 	perEngine := vehicle.ThrustAtAltitude(b.Config.FirstStage, physics.Atmosphere(nav.Altitude).Pressure)
 	if mass <= 0 || perEngine <= 0 {
 		return 0, 0, false

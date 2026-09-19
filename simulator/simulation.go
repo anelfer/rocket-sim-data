@@ -267,6 +267,13 @@ type Simulation struct {
 	// к истинной ориентации, ни проваливания в единичный кватернион.
 	lastValidSensedOrientation physics.Quaternion
 
+	// rateSensor — rate-канал того же гироскопа, отдельный от канала
+	// ориентации (см. sensing.DefaultRateGyroSensor). ПД-демпфирование
+	// (VehicleAttitude.controlOmega) решает по его показанию, а не по
+	// истинной Omega — тем же приёмом, что attitudeSensor для ориентации.
+	rateSensor           *sensing.VectorSensor
+	lastValidSensedOmega physics.Vec3
+
 	// sensorRng — отдельный генератор для шума всех измерительных каналов
 	// (двигательные датчики, остаток топлива, навигация). Не общий с rng:
 	// иначе изменение характеристик датчика (число каналов, частота
@@ -506,6 +513,9 @@ func (s *Simulation) initState() {
 	}, physics.NewLocalFrame(position))
 	s.attitudeSensor = sensing.NewAttitudeSensor(sensing.DefaultAttitudeSensor())
 	s.lastValidSensedOrientation = s.attitude.Orientation
+	s.rateSensor = sensing.NewVectorSensorWithBias(sensing.DefaultRateGyroSensor(),
+		s.attitude.Omega, sensing.GyroTurnOnBiasSigma, s.sensorRng)
+	s.lastValidSensedOmega = s.attitude.Omega
 	s.initVehicles()
 	s.telemetry = s.buildTelemetryLocked()
 }
@@ -703,11 +713,15 @@ func (s *Simulation) step(dt float64) {
 	if m := s.attitudeSensor.UpdateWith(s.attitude.Orientation, dt, s.sensorRng, control.SensorOverrides{}); m.Valid {
 		s.lastValidSensedOrientation = m.Orientation
 	}
+	if m := s.rateSensor.UpdateWith(s.attitude.Omega, dt, s.sensorRng, control.SensorOverrides{}); m.Valid {
+		s.lastValidSensedOmega = m.Value
+	}
 
 	if s.booster != nil && s.stage == 1 {
 		s.booster.elapsed = s.elapsed
 		s.booster.updateSensors(dt)
-		s.booster.updateNavigation(dt, s.booster.apparentAccel)
+		s.booster.updateNavigation(dt, s.booster.sensedApparentAccel)
+		s.booster.logNavError()
 	}
 
 	// 2. Обновление фазы полёта.
@@ -858,6 +872,12 @@ func (s *Simulation) step(dt float64) {
 		// поперёк потока, тормозит бортом, а не миделем.
 		SideArea:      s.sideArea(),
 		AngleOfAttack: s.bodyAngleOfAttack(nav.AirRelativeVelocity),
+	}
+	if s.stage == 1 && s.phase == orbit.PhaseCoast1 && s.ship != nil {
+		// Во время горячего разделения три камеры корабля уже работают.
+		// Пока механический стык закрыт, их осевая сила передаётся всей связке;
+		// масса корабля уже входит в s.dryMass через syncAttachedShip.
+		fm.Thrust += s.ship.propulsion.TotalThrust
 	}
 
 	// 5.1. Удержание на стартовом столе.

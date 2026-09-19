@@ -3511,10 +3511,32 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
+          "expr": "rocket_booster_horizontal_velocity_mps",
+          "legendFormat": "Горизонтальная скорость",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rocket_booster_tower_closing_velocity_mps",
+          "legendFormat": "Сближение с башней (+ к башне)",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
           "expr": "rocket_booster_total_velocity_mps",
           "legendFormat": "Полная скорость",
           "range": true,
-          "refId": "B"
+          "refId": "D"
         }
       ],
       "title": "Скорость бустера",
@@ -3679,30 +3701,40 @@
             {
               "type": "value",
               "options": {
+                "-1": {
+                  "text": "Attached",
+                  "color": "text",
+                  "index": 0
+                },
                 "0": {
                   "text": "Boostback",
                   "color": "blue",
-                  "index": 0
+                  "index": 1
                 },
                 "1": {
                   "text": "Coast",
                   "color": "text",
-                  "index": 1
+                  "index": 2
                 },
                 "2": {
                   "text": "Landing Burn",
                   "color": "orange",
-                  "index": 2
+                  "index": 3
                 },
                 "3": {
                   "text": "Splashdown",
                   "color": "semi-dark-green",
-                  "index": 3
+                  "index": 4
                 },
                 "4": {
                   "text": "Destroyed",
                   "color": "red",
-                  "index": 4
+                  "index": 5
+                },
+                "5": {
+                  "text": "Caught",
+                  "color": "green",
+                  "index": 6
                 }
               }
             }
@@ -3757,7 +3789,7 @@
       ],
       "title": "Фаза возврата бустера",
       "type": "timeseries",
-      "description": "0 — разворотный импульс, 1 — баллистический спуск, 2 — посадочный импульс, 3 — приводнение, 4 — разрушен."
+      "description": "−1 — в составе связки, 0 — разворотный импульс, 1 — баллистический спуск, 2 — посадочный импульс, 3 — приводнение, 4 — разрушен, 5 — пойман."
     },
     {
       "datasource": {

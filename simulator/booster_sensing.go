@@ -77,6 +77,22 @@ func (b *Booster) initSensors(seed int64, position, velocity physics.Vec3,
 	b.attitudeSensor = sensing.NewAttitudeSensor(sensing.DefaultAttitudeSensor())
 	b.sensedOrientation = orientation
 
+	// Rate-канал того же гироскопа, отдельный от канала ориентации (см.
+	// sensing.DefaultRateGyroSensor). Праймингом — как позиция/скорость, не
+	// как ориентация: Omega не имеет специальной точки отсчёта «ошибка
+	// относительно себя», ноль был бы законным, но неверным начальным
+	// показанием, если бустер уже наследует вращение связки.
+	b.rateSensor = sensing.NewVectorSensorWithBias(sensing.DefaultRateGyroSensor(),
+		b.attitude.Omega, sensing.GyroTurnOnBiasSigma, b.sensorRng)
+	b.sensedOmega = b.attitude.Omega
+
+	// Акселерометр — праймингом на текущее (на этом шаге ещё нулевое)
+	// кажущееся ускорение, тем же приёмом, что и rate-канал: это НАСТОЯЩЕЕ
+	// значение b.apparentAccel в момент вызова, а не произвольный ноль.
+	b.accelSensor = sensing.NewVectorSensorWithBias(sensing.DefaultAccelerometerSensor(),
+		b.apparentAccel, sensing.AccelerometerBiasSigma, b.sensorRng)
+	b.sensedApparentAccel = b.apparentAccel
+
 	prop := b.propulsion.PropellantMass()
 	b.fuelSensor = propulsion.NewSensorAt(propulsion.DefaultPropellantSensor(prop), prop)
 	b.sensedFuelMass = prop
@@ -116,6 +132,12 @@ func (b *Booster) updateSensors(dt float64) {
 	if m := b.attitudeSensor.UpdateWith(b.attitude.Orientation, dt, b.sensorRng, none); m.Valid {
 		b.sensedOrientation = m.Orientation
 	}
+	if m := b.rateSensor.UpdateWith(b.attitude.Omega, dt, b.sensorRng, none); m.Valid {
+		b.sensedOmega = m.Value
+	}
+	if m := b.accelSensor.UpdateWith(b.apparentAccel, dt, b.sensorRng, none); m.Valid {
+		b.sensedApparentAccel = m.Value
+	}
 }
 
 // sensedNavState собирает состояние навигации из ПОКАЗАНИЙ — то, чем
@@ -126,11 +148,18 @@ func (b *Booster) updateSensors(dt float64) {
 // находится ступень. Тот же приём и то же обоснование, что в
 // Simulation.sensedNavState.
 //
-// Масса, располагаемая тяга, удельный импульс, время и фаза берутся из
-// истинного состояния — они не измеряются навигационными датчиками (см.
-// заголовок файла). Остальные поля NewNavState выводит из положения и
-// скорости сама, поэтому высота, скорости, местные оси, скоростной напор и
-// элементы орбиты становятся «показанными» автоматически.
+// Масса берётся из бортовой ОЦЕНКИ остатка топлива (sensedFuelMass), а не
+// из истинной массы в баках — тем же прибором (fuelSensor), которым уже
+// пользуется остальное топливное учёта наведения (см. booster_plan.go,
+// booster_ignition.go, booster_abort.go). Располагаемая тяга и удельный
+// импульс остаются истинными: датчика давления в камере, из которого борт
+// мог бы оценивать фактическую тягу, наведение пока не читает нигде (канал
+// в SensorSuite.ChamberPressure существует, но идёт только в телеметрию) —
+// это следующий шаг того же перехода, не сделанный в этом проходе. Время и
+// фаза — бортовые часы и собственный учёт участка полёта, не измерения, и
+// остаются истинными по построению. Остальные поля NewNavState выводит из
+// положения и скорости сама, поэтому высота, скорости, местные оси,
+// скоростной напор и элементы орбиты становятся «показанными» автоматически.
 func (b *Booster) sensedNavState(trueNav orbit.NavState, wind env.WindModel) orbit.NavState {
 	position := b.navPosition
 	velocity := b.navVelocity
@@ -140,21 +169,28 @@ func (b *Booster) sensedNavState(trueNav orbit.NavState, wind env.WindModel) orb
 	if wind != nil {
 		windVel = wind.Velocity(position, altitude, b.elapsed)
 	}
+	mass := b.dryMass() + b.sensedFuelMass
 	return orbit.NewNavState(position, velocity, windVel,
-		trueNav.Mass, trueNav.AvailableThrust, trueNav.ISP, trueNav.Time, trueNav.Phase)
+		mass, trueNav.AvailableThrust, trueNav.ISP, trueNav.Time, trueNav.Phase)
 }
 
-// sensedThrustDirection — направление тяги, каким его ВИДИТ борт: по
-// показанию гироскопа, а не по истинной ориентации корпуса.
+// sensedThrustDirection — направление тяги, каким его ВИДИТ борт: угол
+// качания камер — собственная команда автопилота, известная точно (резольвер
+// привода не моделируется отдельным шумом), приложенная к ориентации,
+// которую борт знает лишь с точностью гироскопа (VehicleAttitude.
+// SensedThrustDirection = controlOrientation + точный локальный вектор тяги).
 //
-// Отклонение камер здесь не учитывается намеренно: угол качания — это
-// собственная команда автопилота (он её знает точно), но применена она к
-// ориентации, которую борт знает лишь с точностью гироскопа, и определяющая
-// неопределённость здесь именно вторая. Величина используется как ПРИЗНАК
-// («помогает ли тяга коррекции промаха», см. updatePhase), а не как точный
-// вектор, и для признака этой точности достаточно.
+// До появления отдельного решения «gimbal остаётся точным» эта функция
+// нарочно ИГНОРИРОВАЛА качание камер — тогда точность привода была таким же
+// открытым вопросом, как и точность гироскопа, и не учитывать его было
+// безопаснее, чем гадать. Теперь, когда gimbal зафиксирован как измеряемый
+// точно, включать его сюда не менее честно и заметно точнее — особенно там,
+// где эта функция используется не как грубый признак «помогает/не помогает»
+// (boostbackAlignment), а как основа непрерывного газового гейта
+// (boostbackAlignmentError): несколько градусов отклонения камер — это
+// системная, а не шумовая, разница, которую прежняя версия отбрасывала целиком.
 func (b *Booster) sensedThrustDirection() physics.Vec3 {
-	return b.sensedOrientation.Rotate(physics.Vec3{X: 1})
+	return b.attitude.SensedThrustDirection()
 }
 
 // sensedAttitudeIn — углы корпуса в местных осях по показанию гироскопа.
@@ -265,6 +301,36 @@ func (b *Booster) updateNavigation(dt float64, specificForce physics.Vec3) {
 		// нечислам.
 		b.navPosition, b.navVelocity = b.sensedPosition, b.sensedVelocity
 	}
+}
+
+// logNavError печатает одну строку в секунду: насколько бортовая ОЦЕНКА
+// (навигационный фильтр, показание гироскопа) расходится с ИСТИННЫМ
+// состоянием. Диагностика для настройки шума приборов — не часть контура
+// управления, она не читает ничего, чем распоряжается наведение, только
+// сравнивает то, что наведение уже использует (navPosition/navVelocity/
+// sensedOrientation/sensedOmega), с состоянием физики.
+func (b *Booster) logNavError() {
+	if b.sensorRng == nil {
+		return
+	}
+	if b.navErrLastLog == math.Trunc(b.elapsed) {
+		return
+	}
+	b.navErrLastLog = math.Trunc(b.elapsed)
+
+	posErr := b.navPosition.Sub(b.state.Position).Norm()
+	velErr := b.navVelocity.Sub(b.state.Velocity).Norm()
+
+	attErr := b.sensedOrientation.Conjugate().Multiply(b.attitude.Orientation).Normalized()
+	if attErr.W < 0 {
+		attErr = physics.Quaternion{W: -attErr.W, X: -attErr.X, Y: -attErr.Y, Z: -attErr.Z}
+	}
+	attErrDeg := 2 * math.Acos(math.Min(1, attErr.W)) * physics.RadToDeg
+
+	omegaErrDeg := b.sensedOmega.Sub(b.attitude.Omega).Norm() * physics.RadToDeg
+
+	log.Printf("🛰️ NAV ERR T+%.1f с: Δpos=%.1f м Δvel=%.2f м/с Δatt=%.2f° Δω=%.2f°/с",
+		b.elapsed, posErr, velErr, attErrDeg, omegaErrDeg)
 }
 
 // Лазерная связь с башней.

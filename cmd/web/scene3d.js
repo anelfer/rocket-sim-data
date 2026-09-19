@@ -433,6 +433,8 @@ function blendFrames() {
     out.booster = { ...bb };
     out.booster.altitude = mix(ba.altitude, bb.altitude);
     out.booster.totalVelocity = mix(ba.totalVelocity, bb.totalVelocity);
+    out.booster.horizontalVelocity = mix(ba.horizontalVelocity, bb.horizontalVelocity);
+    out.booster.towerClosingVelocity = mix(ba.towerClosingVelocity, bb.towerClosingVelocity);
     out.booster.verticalVelocity = mix(ba.verticalVelocity, bb.verticalVelocity);
 
     const bsa = ba.scene, bsb = bb.scene;

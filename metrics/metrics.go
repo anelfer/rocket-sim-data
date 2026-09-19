@@ -132,18 +132,19 @@ var (
 	engineTurbineGauge = gaugeVec("rocket_engine_turbine_temperature_celsius", "Температура на входе турбины, °C")
 
 	// Возвращающийся бустер (RTLS). Появляется только на носителях с активным
-	// возвратом первой ступени и только с момента отделения — до этого момента
-	// и после разрушения все величины не определены (см. undefinedOnStart).
+	// возвратом первой ступени и публикуется с T+0, включая фазу Attached.
 	//
 	// Собственная двигательная установка бустера метрик не заводит отдельно:
 	// её камеры (S1-1 … S1-N) публикуются через тот же rocket_engine_*
 	// с engine_id, что и у корабля — идентификаторы не пересекаются, а вести
 	// две параллельные пары метрик под одни и те же величины незачем.
-	boosterAltitude  = gauge("rocket_booster_altitude_meters", "Высота возвращающегося бустера")
-	boosterLatitude  = gauge("rocket_booster_latitude", "Широта возвращающегося бустера")
-	boosterLongitude = gauge("rocket_booster_longitude", "Долгота возвращающегося бустера")
-	boosterVVel      = gauge("rocket_booster_vertical_velocity_mps", "Вертикальная скорость бустера")
-	boosterTVel      = gauge("rocket_booster_total_velocity_mps", "Полная скорость бустера")
+	boosterAltitude        = gauge("rocket_booster_altitude_meters", "Высота возвращающегося бустера")
+	boosterLatitude        = gauge("rocket_booster_latitude", "Широта возвращающегося бустера")
+	boosterLongitude       = gauge("rocket_booster_longitude", "Долгота возвращающегося бустера")
+	boosterVVel            = gauge("rocket_booster_vertical_velocity_mps", "Вертикальная скорость бустера")
+	boosterHVel            = gauge("rocket_booster_horizontal_velocity_mps", "Горизонтальная скорость бустера относительно поверхности")
+	boosterTowerClosingVel = gauge("rocket_booster_tower_closing_velocity_mps", "Горизонтальная скорость сближения бустера с башней; положительная — к башне")
+	boosterTVel            = gauge("rocket_booster_total_velocity_mps", "Полная скорость бустера")
 	// Сырые углы Эйлера: диагностические. Азимут выдаётся в 0…360, крен —
 	// в −180…180, и оба рвутся на границах там, где корпус поворачивается
 	// плавно. Для чтения ориентации служат непрерывные двойники ниже.
@@ -321,7 +322,7 @@ func collectors() []prometheus.Collector {
 		engineThrustGauge, engineIspGauge, engineChamberGauge,
 		engineNozzleGauge, engineWallGauge, engineTurbineGauge,
 		boosterAltitude, boosterLatitude, boosterLongitude,
-		boosterVVel, boosterTVel, boosterPitch, boosterYaw, boosterRoll,
+		boosterVVel, boosterHVel, boosterTowerClosingVel, boosterTVel, boosterPitch, boosterYaw, boosterRoll,
 		boosterAxisTilt, boosterAttErr, boosterRollInt,
 		boosterRateRoll, boosterRatePitch, boosterRateYaw,
 		boosterFuelMass, boosterThrottle, boosterEngines, boosterPhase,
@@ -367,11 +368,10 @@ func undefinedOnStart() []prometheus.Gauge {
 		stageSpinRate, stageAoA, stageShockTemp, stageIonization,
 		stagePlasmaFreq, stageBlackout,
 
-		// Бустер существует только на носителях с активным возвратом,
-		// и только с момента отделения — та же причина, что и у отработавшей
-		// ступени выше.
+		// Бустер существует только на носителях с активным возвратом. До
+		// первого снимка T+0 данных ещё нет, поэтому начальное значение NaN.
 		boosterAltitude, boosterLatitude, boosterLongitude,
-		boosterVVel, boosterTVel, boosterPitch, boosterYaw, boosterRoll,
+		boosterVVel, boosterHVel, boosterTowerClosingVel, boosterTVel, boosterPitch, boosterYaw, boosterRoll,
 		boosterAxisTilt, boosterAttErr, boosterRollInt,
 		boosterRateRoll, boosterRatePitch, boosterRateYaw,
 		boosterFuelMass, boosterThrottle, boosterEngines, boosterPhase,
@@ -572,11 +572,13 @@ type GridFinSample struct {
 type BoosterSample struct {
 	Phase float64
 
-	Altitude         float64
-	Latitude         float64
-	Longitude        float64
-	VerticalVelocity float64
-	TotalVelocity    float64
+	Altitude             float64
+	Latitude             float64
+	Longitude            float64
+	VerticalVelocity     float64
+	HorizontalVelocity   float64
+	TowerClosingVelocity float64
+	TotalVelocity        float64
 
 	Pitch, Yaw, Roll float64
 
@@ -660,6 +662,8 @@ func SetBooster(s BoosterSample) {
 	boosterLatitude.Set(s.Latitude)
 	boosterLongitude.Set(s.Longitude)
 	boosterVVel.Set(s.VerticalVelocity)
+	boosterHVel.Set(s.HorizontalVelocity)
+	boosterTowerClosingVel.Set(s.TowerClosingVelocity)
 	boosterTVel.Set(s.TotalVelocity)
 	boosterPitch.Set(s.Pitch)
 	boosterYaw.Set(s.Yaw)

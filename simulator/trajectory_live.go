@@ -106,6 +106,7 @@ func (s *Simulation) observeLive() {
 	if b := s.detachedBooster(); b != nil && !l.booster.done {
 		bp := trajectoryPointOf(t, b.reportElapsed(t), b.state.Position, b.state.Velocity,
 			b.phase.String(), target)
+		_, bp.AlongTrack, _ = b.landingMiss(b.state.Position, b.reportElapsed(t))
 		first := len(l.booster.points) == 0
 		l.booster.observe(t, bp, liveTrajectorySample, sink, "Бустер")
 		if first && len(l.booster.points) > 0 {

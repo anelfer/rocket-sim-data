@@ -259,14 +259,12 @@ func (b *Booster) poweredApproachLead(p landingPrediction) float64 {
 // TestBodyAeroSmallOffsetIsNotABrake) — отклонение здесь орган БОКОВОГО
 // управления, а не тормоз.
 func (b *Booster) planMissVector(nav orbit.NavState) (east, north, miss, flightTime float64) {
-	radius := b.Config.Diameter / 2
-	impact, ft, ok := predictImpact(nav.Position, nav.Velocity,
-		b.dryMass()+b.state.FuelMass, math.Pi*radius*radius,
-		b.Config.FirstStageLength*b.Config.Diameter, 180)
+	impact, ok := b.predictCoastIntercept(nav, 0, 0, b.ignitionAlignDelay(nav))
 	if !ok {
 		nan := math.NaN()
 		return nan, nan, nan, nan
 	}
+	ft := impact.FlightTime
 	target := physics.GeodeticToECEF(b.landingGroundAimPoint())
 	if b.phase == BoosterCoast && b.plan.ApproachLead > 0 {
 		horizontal := nav.GroundRelativeVelocity.Sub(nav.Frame.Up.Scale(nav.RadialVelocity))
@@ -277,7 +275,7 @@ func (b *Booster) planMissVector(nav orbit.NavState) (east, north, miss, flightT
 			target = target.Sub(dirECEF.Scale(b.plan.ApproachLead))
 		}
 	}
-	d := physics.ECIToECEF(impact, b.elapsed+ft).Sub(target)
+	d := physics.ECIToECEF(impact.Position, b.elapsed+ft).Sub(target)
 
 	// Раскладка — в местных осях ТЕКУЩЕЙ позиции (там же, где потом
 	// строится цель ориентации): восток и север физически те же
@@ -443,7 +441,7 @@ func (b *Booster) planAbortReason(nav orbit.NavState, p landingPrediction, reach
 	if p.Dry {
 		return landingAbortFuel
 	}
-	if p.Ran && p.FuelUsed*landingPlanFuelMargin > b.propulsion.PropellantMass() {
+	if p.Ran && p.FuelUsed*landingPlanFuelMargin > b.sensedFuelMass {
 		return landingAbortFuel
 	}
 

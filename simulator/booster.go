@@ -40,7 +40,7 @@ type BoosterPhase int
 const (
 	// BoosterBoostback — разворот и гашение горизонтальной скорости "от
 	// площадки": бустер жжёт против движения, ступенями сокращая число
-	// работающих камер (33→13→3→0, по времени манёвра — см.
+	// работающих камер (33→13→5→0, по потребной тяге — см.
 	// boostbackEngineGroup) до самого его конца.
 	BoosterBoostback BoosterPhase = iota
 
@@ -90,11 +90,12 @@ func (p BoosterPhase) String() string {
 	}
 }
 
-// Boostback uses the thirteen restartable, steerable centre engines. Starting
-// all 33 here spent most of the return reserve without adding useful control
-// authority and did not match the published Super Heavy flight sequence.
 const (
-	boosterBoostbackHigh = 13
+	// После переворота бустбэк V3 последовательно использует все камеры,
+	// затем маневренное кольцо с центром и симметричную конечную пятёрку.
+	boosterBoostbackFull = 33
+	boosterBoostbackCore = 13
+	boosterBoostbackTrim = 5
 
 	boosterLandingHigh = 13 // повторный розжиг для посадочного импульса
 	boosterLandingMid  = 5
@@ -261,6 +262,14 @@ type Booster struct {
 	*flightBody
 	gridFins *SurfaceSet
 
+	// predictionWind и predictionDensityFactor — те же условия среды,
+	// которыми текущий такт интегрирует настоящий бустер. Все прогнозы
+	// возврата читают их отсюда, поэтому бустбэк и расчёт розжига больше не
+	// планируют полёт в стандартной безветренной атмосфере, когда физика
+	// исполняет его в разыгранном для пуска ветре и плотности.
+	predictionWind          env.WindModel
+	predictionDensityFactor float64
+
 	// engineLayout — геометрия ВСЕХ камер первой ступени (позиция, способна
 	// ли качаться), в том же порядке, что и propulsion.Engines — см.
 	// NewBooster. Неизменна за весь полёт (позиции камер не двигаются),
@@ -348,8 +357,59 @@ type Booster struct {
 	// но сам разворотный импульс этим приёмом ещё не был накрыт. Это и есть
 	// первопричина того, что бустер входил в Coast уже вращающимся —
 	// а не начинал его почти неподвижным, как должен по физике манёвра.
-	boostbackCommandedDir  physics.Vec3
-	boostbackCommandedRate float64
+	boostbackCommandedDir   physics.Vec3
+	boostbackCommandedRate  float64
+	boostbackGroupDwell     float64
+	boostbackGroupStartedAt float64
+
+	// Earth-fixed bearing from separation toward the tower. Boostback is one
+	// continuous braking impulse; after its coast prediction reaches the tower
+	// the guidance must shut down, not reverse and accelerate away again.
+	boostbackReturnECEF physics.Vec3
+
+	// Один прогноз свободного участка используется всеми каналами бустбэка
+	// в пределах одного физического такта. Наведение, выбор группы, газ и
+	// отсечка поэтому видят одну и ту же границу состояния, а дорогой RK4
+	// прогноз не повторяется несколько раз с теми же входными данными.
+	boostbackPredictionAt       float64
+	boostbackPredictionMiss     physics.Vec3
+	boostbackPredictionVelocity physics.Vec3
+	boostbackPredictionTime     float64
+	boostbackPredictionOK       bool
+
+	// debugBoostbackTraceLastLog — throttle for logBoostbackTrace, temporary
+	// diagnostic.
+	debugBoostbackTraceLastLog float64
+
+	// boostbackAlongZeroVx — vx latched the first tick the atmospheric
+	// intercept prediction shows overshoot (xImpactAtmo≤0, same sign as
+	// boostbackHorizontalVelocityToGain's along≤0) in the current burn.
+	// NaN until latched. Reset alongside boostbackBurnStart. Temporary
+	// diagnostic — see logBoostbackTrace's ΔvxSinceAlongZero.
+	boostbackAlongZeroVx float64
+
+	// slewPredictionAt/Impact/Result/OK — cache for predictImpactAfterSlew
+	// (booster_slew_predict.go), refreshed at slewPredictionInterval rather
+	// than every physics tick.
+	slewPredictionAt     float64
+	slewPredictionImpact float64
+	slewPredictionResult boostbackSlewResult
+	slewPredictionOK     bool
+
+	// slewCheckpoints — pending future-state snapshots from the most recent
+	// DIAGNOSTIC predictor run, consumed by validateSlewCheckpoints as real
+	// elapsed time reaches each one. See booster_slew_predict.go.
+	slewCheckpoints []slewCheckpoint
+
+	// slewDiagnosticAt — throttle for predictSlewDiagnostic, separate from
+	// the operational predictor's slewPredictionAt.
+	slewDiagnosticAt float64
+
+	// plantShadow/plantShadowAt — the open-loop rigid-body replay that
+	// isolates torque/inertia/integration fidelity from control-law
+	// fidelity. See booster_slew_predict.go's "shadow body" section.
+	plantShadow   plantShadowState
+	plantShadowAt float64
 
 	// outboundSpeed — модуль горизонтальной скорости в момент отделения, м/с.
 	// Используется только как признак "было ли вообще горизонтальное
@@ -599,15 +659,19 @@ type Booster struct {
 	towerPositionSensor *sensing.VectorSensor
 	towerVelocitySensor *sensing.VectorSensor
 	attitudeSensor      *sensing.AttitudeSensor
+	rateSensor          *sensing.VectorSensor
+	accelSensor         *sensing.VectorSensor
 	fuelSensor          *propulsion.Sensor
 
 	// Последние ДОСТОВЕРНЫЕ показания. На пропуске связи держится
 	// предыдущее значение — не истина (это сделало бы датчик фикцией) и не
 	// ноль (наведение отработало бы выдуманный скачок).
-	sensedPosition    physics.Vec3
-	sensedVelocity    physics.Vec3
-	sensedOrientation physics.Quaternion
-	sensedFuelMass    float64
+	sensedPosition      physics.Vec3
+	sensedVelocity      physics.Vec3
+	sensedOrientation   physics.Quaternion
+	sensedOmega         physics.Vec3
+	sensedApparentAccel physics.Vec3
+	sensedFuelMass      float64
 
 	// navPosition, navVelocity — НАВИГАЦИОННОЕ РЕШЕНИЕ: результат
 	// фильтрации показаний вместе со счислением по известному ускорению
@@ -615,6 +679,10 @@ type Booster struct {
 	// распоряжается наведение.
 	navPosition physics.Vec3
 	navVelocity physics.Vec3
+
+	// navErrLastLog — throttle for logNavError (once per second), тем же
+	// приёмом, что и debugBoostbackTraceLastLog.
+	navErrLastLog float64
 
 	// apparentAccel — кажущееся ускорение предыдущего такта (все силы,
 	// кроме тяготения, делённые на массу; оси ECI). Это в точности то, что
@@ -745,7 +813,7 @@ func NewBooster(cfg vehicle.Config, position, velocity physics.Vec3, elapsed flo
 	b := newBoosterForBody(cfg, body, elapsed, rng, seed)
 	// Standalone return scenarios start with the hot-stage engines already spinning.
 	// Full simulations inherit their actual hardware state instead.
-	for i := 0; i < hotStageEngines && i < len(body.propulsion.Engines); i++ {
+	for _, i := range b.engineIndicesByNumbers(landingGroup5EngineNumbers) {
 		tp := body.propulsion.Engines[i].Turbopump
 		tp.Speed = tp.Config.DesignSpeed
 	}
@@ -781,6 +849,12 @@ func newBoosterForBody(cfg vehicle.Config, body *flightBody, elapsed float64,
 		coastLeanAuthority:         math.NaN(),
 		coastLeanApplied:           math.NaN(),
 		boostbackBurnStart:         math.NaN(),
+		boostbackPredictionAt:      math.NaN(),
+		boostbackAlongZeroVx:       math.NaN(),
+		slewPredictionAt:           math.NaN(),
+		slewDiagnosticAt:           math.NaN(),
+		plantShadowAt:              math.NaN(),
+		boostbackGroupStartedAt:    elapsed,
 		towerArmGap:                catchArmOpenGap,
 		tower:                      newCatchTower(cfg),
 	}
@@ -964,7 +1038,14 @@ const (
 // boostbackCutoffDeltaV — Δv, которую камеры ещё выдадут после того, как
 // условие отсечки выполнилось: за время решения и за хвост выключения, м/с.
 func (b *Booster) boostbackCutoffDeltaV(nav orbit.NavState) float64 {
-	mass := b.dryMass() + b.state.FuelMass
+	// Масса для НАВЕДЕНИЯ — по бортовой оценке остатка (sensedFuelMass), а
+	// не по истинной массе в баках: реальный борт судит о своей массе по
+	// прибору, а не по факту (см. booster_sensing.go, fuelSensor). Тот же
+	// переход — во всех функциях этого файла, читающих массу для расчёта
+	// требуемой/располагаемой тяги, момента или дельты скорости. Истинная
+	// масса остаётся истинной только там, где считается сама физика
+	// (RK4-интегратор, propulsion — расход топлива, ускорение корпуса).
+	mass := b.dryMass() + b.sensedFuelMass
 	if mass <= 0 {
 		return 0
 	}
@@ -979,58 +1060,82 @@ func (b *Booster) boostbackCutoffDeltaV(nav orbit.NavState) float64 {
 	return thrust * (boostbackDecisionLag + boostbackShutdownTail) / mass
 }
 
-// boostbackTrimGroup — сколько камер допустимо держать по ТОЧНОСТИ на
-// подходе к цели.
-//
-// Точность последнего инкремента задаётся не критерием отсечки, а тем,
-// каким минимальным импульсом располагает двигательная установка: чем
-// больше камер, тем крупнее квант коррекции и тем больше остаточный промах,
-// который никаким выбором момента не убрать. Тринадцать камер дают квант
-// около 650 м по точке падения, одна — около пятидесяти.
-//
-// Поэтому по мере того, как остаток коррекции сходится к кванту основной
-// группы, допускается переход 13 → 3 для короткой доводки.
-func (b *Booster) boostbackTrimGroup(nav orbit.NavState, scheduled int) int {
-	dv, ok := b.boostbackVelocityToGain(nav)
-	if !ok {
-		return scheduled
+var boostbackEngineSequence = []int{
+	boosterBoostbackFull,
+	boosterBoostbackCore,
+	boosterBoostbackTrim,
+}
+
+// setBoostbackEngineGroup сохраняет физическую симметрию групп. Все 33
+// включаются целиком; 13 и 5 выбираются по тем же явным номерам камер, что
+// используются посадочным импульсом, поэтому конечная пятёрка не создаёт
+// паразитный момент относительно оси бустера.
+func (b *Booster) setBoostbackEngineGroup(n int) {
+	switch n {
+	case boosterBoostbackFull:
+		b.setEngineGroup(n)
+	case boosterBoostbackCore:
+		b.setEngineGroupIndices(b.engineIndicesByNumbers(landingGroup13EngineNumbers))
+	case boosterBoostbackTrim:
+		b.setEngineGroupIndices(b.engineIndicesByNumbers(landingGroup5EngineNumbers))
+	default:
+		b.setEngineGroup(0)
 	}
-	mass := b.dryMass() + b.state.FuelMass
+}
+
+// updateBoostbackEngineGroup выполняет необратимую последовательность
+// 33→13→5. Переход разрешён, когда потребная тяга уже ниже минимальной тяги
+// текущей группы и одновременно помещается в максимум следующей. Это
+// физические границы камер, а не расписание по секундам.
+func (b *Booster) updateBoostbackEngineGroup(nav orbit.NavState, dt float64) {
+	current := b.propulsion.Commissioned
+	idx := -1
+	for i, n := range boostbackEngineSequence {
+		if n == current {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 || idx == len(boostbackEngineSequence)-1 {
+		b.boostbackGroupDwell = 0
+		return
+	}
+	minimumGroupTime := 0.0
+	switch current {
+	case boosterBoostbackFull:
+		minimumGroupTime = 5.0
+	case boosterBoostbackCore:
+		minimumGroupTime = 8.0
+	}
+	if b.elapsed-b.boostbackGroupStartedAt < minimumGroupTime {
+		b.boostbackGroupDwell = 0
+		return
+	}
+
+	mass := b.dryMass() + b.sensedFuelMass
 	perEngine := vehicle.ThrustAtAltitude(b.Config.FirstStage,
 		physics.Atmosphere(nav.Altitude).Pressure)
 	if mass <= 0 || perEngine <= 0 {
-		return scheduled
+		b.boostbackGroupDwell = 0
+		return
 	}
-
-	step := boostbackDecisionLag + boostbackShutdownTail
-	group := scheduled
-	for _, n := range boostbackTrimSequence {
-		if n >= group {
-			continue
-		}
-		quantum := perEngine * float64(group) * b.minThrottle() * step / mass
-		if dv.Norm() > quantum*boostbackTrimMargin {
-			break
-		}
-		group = n
+	required := b.boostbackUnconstrainedAccelCommand(nav).Norm() * mass
+	next := boostbackEngineSequence[idx+1]
+	minCurrent := perEngine * float64(current) * b.minThrottle()
+	maxNext := perEngine * float64(next)
+	if required < minCurrent && required <= maxNext {
+		b.boostbackGroupDwell += dt
+	} else {
+		b.boostbackGroupDwell = 0
+		return
 	}
-	return group
-}
-
-// boostbackTrimSequence — группы доворота по убыванию. Последняя, из одной
-// центральной камеры, — та же, на которой заканчивается посадочный импульс
-// (boosterLandingHover): камера на оси, её тяга не даёт опрокидывающего
-// момента.
-var boostbackTrimSequence = []int{boosterLandingLow}
-
-// boostbackEngineGroup returns the nominal published boostback group. Fine
-// trimming, when justified by the remaining impulse quantum, is applied by
-// boostbackTrimGroup.
-func (b *Booster) boostbackEngineGroup(sinceStart float64) int {
-	if sinceStart < boostbackTotalDuration {
-		return boosterBoostbackHigh
+	if b.boostbackGroupDwell >= landingGroupDwellTime {
+		b.setBoostbackEngineGroup(next)
+		b.boostbackGroupDwell = 0
+		b.boostbackGroupStartedAt = b.elapsed
+		log.Printf("↘️ Бустбэк сократил группу %d→%d камер на T+%.1f с: потребно %.1f МН",
+			current, next, b.elapsed, required/1e6)
 	}
-	return 0
 }
 
 // landingEngineSequence — штатная последовательность групп посадочного
@@ -1106,7 +1211,7 @@ const landingFeedbackGain = 2.0
 // собственном, а не на чужом заниженном бюджете большую часть времени —
 // разрыв гасится только на несколько секунд вокруг самого перехода.
 func (b *Booster) updateLandingAccelBudget(nav orbit.NavState, dt float64) {
-	mass := b.dryMass() + b.state.FuelMass
+	mass := b.dryMass() + b.sensedFuelMass
 	if mass <= 0 {
 		return
 	}
@@ -1182,7 +1287,7 @@ func (b *Booster) landingAccelBudget() float64 {
 // всю располагаемую тягу и отпускает её по мере накопления запаса — это и
 // есть поздний импульс на большой тяге.
 func (b *Booster) landingRequiredThrust(nav orbit.NavState) float64 {
-	mass := b.dryMass() + b.state.FuelMass
+	mass := b.dryMass() + b.sensedFuelMass
 	if mass <= 0 {
 		return 0
 	}
@@ -1386,7 +1491,7 @@ func (b *Booster) landingHorizontalAccelDemand(nav orbit.NavState) physics.Vec3 
 	vh := landingHorizontalVelocity(nav)
 	x := b.landingHorizontalPositionError(nav)
 
-	mass := b.dryMass() + b.state.FuelMass
+	mass := b.dryMass() + b.sensedFuelMass
 	perEngine := vehicle.ThrustAtAltitude(b.Config.FirstStage,
 		physics.Atmosphere(nav.Altitude).Pressure)
 	maxThrustAccel := perEngine * float64(b.propulsion.Commissioned) / mass
@@ -1503,7 +1608,7 @@ func (b *Booster) landingDesiredThrust(nav orbit.NavState) (vec physics.Vec3, sa
 			// Сколько нужно, чтобы просто ПОГАСИТЬ снос за оставшееся
 			// время. Это неотъемлемый минимум: снос, не погашенный к
 			// касанию, — это скорость касания.
-			mass := b.dryMass() + b.state.FuelMass
+			mass := b.dryMass() + b.sensedFuelMass
 			null := landingHorizontalVelocity(nav).Norm() /
 				b.landingStoppingTime(nav) * mass
 
@@ -1676,7 +1781,7 @@ func clampTiltAbout(v, up physics.Vec3, limit float64) physics.Vec3 {
 // closed-loop East/North position and velocity guidance to the tower. The
 // result is a commanded force vector, before propulsion and attitude limits.
 func (b *Booster) landingTerminalThrust(nav orbit.NavState) physics.Vec3 {
-	mass := b.dryMass() + b.state.FuelMass
+	mass := b.dryMass() + b.sensedFuelMass
 	if mass <= 0 {
 		return physics.Vec3{}
 	}
@@ -1884,7 +1989,7 @@ func (b *Booster) landingAuthorityConstrainedThrust(nav orbit.NavState) (vec phy
 // веса и сопротивления — величина, которой в конечном счёте оперирует
 // кинематика тормозного пути (landingStoppingDistance).
 func (b *Booster) groupAccelEnvelope(nav orbit.NavState, n int) (aMin, aMax float64) {
-	mass := b.dryMass() + b.state.FuelMass
+	mass := b.dryMass() + b.sensedFuelMass
 	if mass <= 0 || n <= 0 || len(b.propulsion.Engines) == 0 {
 		return 0, 0
 	}
@@ -1981,7 +2086,7 @@ func (b *Booster) landingVerticalDemand(nav orbit.NavState, desired physics.Vec3
 	if -nav.RadialVelocity > 0 {
 		return required
 	}
-	mass := b.dryMass() + b.state.FuelMass
+	mass := b.dryMass() + b.sensedFuelMass
 	weight := mass * physics.GravityMagnitudeAtAltitude(nav.Altitude)
 	return math.Min(required, weight)
 }
@@ -2022,7 +2127,7 @@ func (b *Booster) updateHoverPulse(nav orbit.NavState) {
 		return
 	}
 	minThrottle := b.propulsion.Engines[0].Config.MinThrottle
-	mass := b.dryMass() + b.state.FuelMass
+	mass := b.dryMass() + b.sensedFuelMass
 	weight := mass * physics.GravityMagnitudeAtAltitude(nav.Altitude)
 
 	if b.propulsion.Commissioned > 0 {
@@ -2036,7 +2141,7 @@ func (b *Booster) updateHoverPulse(nav orbit.NavState) {
 
 	// Пауза кончается, когда ступень набрала заметное снижение: зажигать
 	// раньше незачем — камеры всё равно дадут больше веса.
-	if b.hoverPaused && descent >= hoverReigniteSpeed && b.state.FuelMass > 0 {
+	if b.hoverPaused && descent >= hoverReigniteSpeed && b.sensedFuelMass > 0 {
 		b.setEngineGroupIndices(b.landingGroupIndices[b.landingGroupIndex])
 		// Осадка — та же, что и при первом розжиге посадочного импульса:
 		// без неё повторный запуск идёт с кавитацией.
@@ -2133,7 +2238,7 @@ func (b *Booster) updateLandingEngineGroup(nav orbit.NavState, dt float64) {
 	next := landingEngineSequence[idx+1]
 	minCurrent := perEngine * float64(current) * minThrottle
 	maxNext := perEngine * float64(next)
-	mass := b.dryMass() + b.state.FuelMass
+	mass := b.dryMass() + b.sensedFuelMass
 	g := physics.GravityMagnitudeAtAltitude(nav.Altitude)
 
 	// Anticipate the lower-throttle floor as well as reacting to the current
@@ -2432,17 +2537,18 @@ func openLoopBodyAxis(position, flow physics.Vec3, angleOfAttackDeg float64) phy
 	return retro.Scale(math.Cos(offset)).Add(up.Unit().Scale(math.Sin(offset))).Unit()
 }
 
-// landingPredictedImpact — Stage 4.11, п.5,6: баллистический прогноз точки
-// посадки ОТ ТЕКУЩЕГО состояния бустера (predictBallisticImpact) и промах,
-// который он бы дал относительно launchTarget — используется и Boostback
-// guidance (closed-loop, п.4,6), и диагностикой (п.3,10).
+// landingPredictedImpact — прогноз точки посадки от текущего состояния и
+// промах относительно launchTarget. Использует общий прогноз Coast с той же
+// атмосферой, что и физика полёта; функция сохранена как интерфейс
+// диагностической телеметрии.
 func (b *Booster) landingPredictedImpact(nav orbit.NavState, elapsedNow float64) (impactMiss, impactDownrange, impactCrossrange, flightTime float64, ok bool) {
-	impactECI, dt, ok := predictBallisticImpact(nav.Position, nav.Velocity)
+	impact, ok := b.predictCoastIntercept(nav, 0, 0, b.ignitionAlignDelay(nav))
 	if !ok {
-		return 0, 0, 0, dt, false
+		return 0, 0, 0, 0, false
 	}
-	impactMiss, impactDownrange, impactCrossrange = b.landingMiss(impactECI, elapsedNow+dt)
-	return impactMiss, impactDownrange, impactCrossrange, dt, true
+	impactMiss, impactDownrange, impactCrossrange = b.landingMiss(
+		impact.Position, elapsedNow+impact.FlightTime)
+	return impactMiss, impactDownrange, impactCrossrange, impact.FlightTime, true
 }
 
 // Step продвигает состояние бустера на dt секунд. Вызывается из того же
@@ -2454,11 +2560,15 @@ func (b *Booster) Step(dt float64, elapsed float64, wind env.WindModel, densityF
 		return
 	}
 
+	b.predictionWind = wind
+	b.predictionDensityFactor = densityFactor
+
 	altitude := b.state.Altitude()
 	windVel := b.windVelocity(wind, altitude)
 	nav := orbit.NewNavState(b.state.Position, b.state.Velocity, windVel,
 		b.dryMass()+b.state.FuelMass, b.propulsion.TotalThrust, cfgVacuumISP(b.Config),
 		elapsed, orbit.PhaseEntry)
+	nav.DynamicPressure *= b.returnDensityFactor()
 
 	atm := physics.Atmosphere(nav.Altitude)
 	atm.Density *= densityFactor
@@ -2469,10 +2579,14 @@ func (b *Booster) Step(dt float64, elapsed float64, wind env.WindModel, densityF
 	b.updateSensors(dt)
 
 	// Навигационное решение: счисление по кажущемуся ускорению плюс
-	// коррекция по приборам. Кажущееся ускорение — предыдущего такта: на
-	// этом оно ещё не посчитано (тот же приём и то же запаздывание, что у
-	// prevAxialAccel).
-	b.updateNavigation(dt, b.apparentAccel)
+	// коррекция по приборам. Кажущееся ускорение — ПОКАЗАНИЕ акселерометра
+	// предыдущего такта: на этом оно ещё не посчитано (тот же приём и то же
+	// запаздывание, что у prevAxialAccel), и счисление обязано идти по
+	// прибору, а не по истинному значению — иначе оно обходило бы
+	// собственный шум и дрейф акселерометра в обход того самого фильтра,
+	// который их и призван сглаживать.
+	b.updateNavigation(dt, b.sensedApparentAccel)
+	b.logNavError()
 
 	if b.phase == BoosterSplashdown {
 		b.advanceTopple(dt)
@@ -2492,6 +2606,7 @@ func (b *Booster) Step(dt float64, elapsed float64, wind env.WindModel, densityF
 	// высоте); navSensed — то, что борт о себе знает, им пользуется
 	// НАВЕДЕНИЕ: смена фаз, цель ориентации, уставка тяги.
 	navSensed := b.sensedNavState(nav, wind)
+	navSensed.DynamicPressure *= b.returnDensityFactor()
 
 	b.updatePhase(navSensed, dt)
 
@@ -2510,11 +2625,26 @@ func (b *Booster) Step(dt float64, elapsed float64, wind env.WindModel, densityF
 	})
 
 	// Автопилот считает ошибку по ПОКАЗАНИЮ гироскопа, а не по истинной
-	// ориентации — тот же приём, что у корабля (см. simulation.go, где
-	// SensedOrientation присваивается перед вызовом Update). Интегрирование
-	// самой истинной ориентации по угловой скорости это не затрагивает.
+	// ориентации и угловой скорости — тот же приём, что у корабля (см.
+	// simulation.go, где SensedOrientation/SensedOmega присваиваются перед
+	// вызовом Update). Интегрирование самой истинной ориентации и Omega
+	// по угловому ускорению это не затрагивает.
 	b.attitude.SensedOrientation = b.sensedOrientation
+	b.attitude.SensedOmega = b.sensedOmega
+	b.attitude.HasSensedOmega = true
 	b.updateAttitude(dt, targetQ, target, nav, atm)
+
+	if b.phase == BoosterBoostback && math.IsNaN(b.boostbackBurnStart) {
+		b.logFlipTorqueBudget(navSensed)
+	}
+	if b.phase == BoosterBoostback && !math.IsNaN(b.boostbackBurnStart) {
+		b.predictSlewDiagnostic(navSensed)
+	}
+	if b.phase == BoosterBoostback || b.phase == BoosterCoast {
+		b.validateSlewCheckpoints(navSensed)
+		b.maybeStartPlantShadow()
+		b.advancePlantShadow(dt)
+	}
 
 	thrustDir := b.attitude.ThrustDirection()
 	bodyAxis := b.attitude.Orientation.Rotate(physics.Vec3{X: 1})
@@ -2661,25 +2791,23 @@ func (b *Booster) updatePhase(nav orbit.NavState, dt float64) {
 		align, alignOK := b.boostbackAlignment(nav)
 		if math.IsNaN(b.boostbackBurnStart) && alignOK && align >= boostbackAlignedCos {
 			b.boostbackBurnStart = b.elapsed
+			b.boostbackGroupDwell = 0
+			b.boostbackGroupStartedAt = b.elapsed
+			b.setBoostbackEngineGroup(boosterBoostbackFull)
 			log.Printf("↩️ Бустер развернулся на T+%.1f с (%.1f с от отделения): "+
-				"тяга направлена по коррекции (косинус %.2f), начат плановый "+
-				"разворотный импульс",
+				"тяга направлена по единой команде (косинус %.2f), "+
+				"включены 33 камеры",
 				b.elapsed, b.elapsed-b.boostbackStartElapsed, align)
 		}
 		if math.IsNaN(b.boostbackBurnStart) {
-			// Разворот: камеры горят (иначе нечем качать), но на нижнем
-			// пределе — см. boostbackThrottle.
-			b.setEngineGroup(boosterBoostbackHigh)
+			// До выравнивания работают только 13 управляемых камер: полный газ
+			// даёт им максимальный TVC-момент, а наружные 20 не разгоняют
+			// ступень в старом направлении. 33→13→5 начинается после переворота.
+			b.setBoostbackEngineGroup(boosterBoostbackCore)
 		} else {
-			group := b.boostbackEngineGroup(b.elapsed - b.boostbackBurnStart)
-			// Расписание задаёт, сколько камер манёвр может себе позволить
-			// по тепловому и структурному бюджету, а подход к цели — сколько
-			// их допустимо по ТОЧНОСТИ (boostbackTrimGroup). Берётся меньшее.
-			if trim := b.boostbackTrimGroup(nav, group); trim < group {
-				group = trim
-			}
-			b.setEngineGroup(group)
+			b.updateBoostbackEngineGroup(nav, dt)
 		}
+		b.logBoostbackTrace(nav)
 
 		// Stage 4.11, п.8 (пересмотрено Stage 4.15): shutdown criterion — по
 		// тренду ТЕКУЩЕЙ горизонтальной ошибки положения
@@ -2756,7 +2884,8 @@ func (b *Booster) updatePhase(nav orbit.NavState, dt float64) {
 		// плановому времени и уходил в перелёт (измерено: промах 18 км в
 		// момент пересечения, 151 км через двадцать секунд).
 		shutdownByMiss := false
-		if dv, ok := b.boostbackVelocityToGain(nav); ok {
+		if dv, ok := b.boostbackHorizontalVelocityToGain(nav); ok &&
+			b.propulsion.Commissioned == boosterBoostbackTrim {
 			// Команда на выключение подаётся НЕ когда остаток мал, а когда
 			// его доберёт сам хвост выключения.
 			//
@@ -2798,9 +2927,9 @@ func (b *Booster) updatePhase(nav orbit.NavState, dt float64) {
 		}
 
 		// Плановое время манёвра истекло (см. boostbackTotalDuration) —
-		// центральная тройка не держится до кинематической сходимости,
+		// конечная пятёрка не держится до кинематической сходимости,
 		// сколько бы это ни заняло, а гасится по тому же плану, что и
-		// переходы 33→13→3 выше (тепловой/структурный бюджет, не мгновенная
+		// переходы 33→13→5 выше (тепловой/структурный бюджет, не мгновенная
 		// кинематика). Без этого условия тройка тянула манёвр до 130+с на
 		// одной лишь себе (что реальный Super Heavy не делает).
 		// Плановая продолжительность отсчитывается от НАЧАЛА ПРОДУКТИВНОГО
@@ -2832,6 +2961,7 @@ func (b *Booster) updatePhase(nav orbit.NavState, dt float64) {
 			log.Printf("🔄 Бустер завершил разворотный импульс на T+%.1f с: "+
 				"высота %.1f км, остаток топлива %.1f т",
 				b.elapsed, nav.Altitude/1000, b.propulsion.PropellantMass()/1000)
+			b.logReturnState("отсечка бустбэка", nav)
 		}
 
 	case BoosterCoast:
@@ -3044,15 +3174,26 @@ func (b *Booster) landingDirectionFloor(nav orbit.NavState) float64 {
 
 const (
 	// boosterMaxReferenceRate — потолок угловой скорости опорного
-	// направления, рад/с (15 °/с). Разворот на 140° при таком потолке
-	// занимает около двенадцати секунд — порядок настоящей ступени.
+	// направления, рад/с (40 °/с). Раньше здесь стояло 15 °/с ("пятнадцать-
+	// двадцать секунд на разворот, порядок настоящей ступени") — оценка на
+	// глаз, без привязки к конкретному полёту. По факту Super Heavy V3:
+	// на Flight 13 разделение — T+2:21, старт полнотяжного boostback —
+	// T+2:25 (Flight 14 в профиле — T+2:22→T+2:27), то есть ВЕСЬ манёвр
+	// разворота с довыходом на полную тягу 33 камер укладывается в 4-5 с, а
+	// не в 12-20. При 15 °/с разворот на 140° занимал у нас ~12 с — втрое
+	// дольше реального.
 	//
 	// Ниже опускать нельзя не из соображений красоты: разворотный импульс
 	// начинается ТОЛЬКО после того, как корпус развернулся, и каждая
 	// секунда разворота — это секунда полёта по баллистике, которую потом
-	// отыгрывать тягой. Замерено: при потолке 10 °/с разворот занимал 27 с
-	// вместо 17, и на разворотный импульс уходило на 124 т больше.
-	boosterMaxReferenceRate = 15 * physics.DegToRad
+	// отыгрывать тягой. Замерено (на прежнем потолке): при 10 °/с разворот
+	// занимал 27 с вместо 17, и на разворотный импульс уходило на 124 т
+	// больше. Прямого измерения на 40 °/с ещё не было — предел взят из
+	// целевого времени манёвра (140°/4.5с ≈ 31 °/с в среднем, с запасом на
+	// разгон/торможение опоры), а не подобран по факту; при развороте на
+	// бОльший угол или недостатке момента (see referenceAngularAccel) он
+	// всё равно сработает как верхняя граница, а не как гарантия 4-5 с.
+	boosterMaxReferenceRate = 40 * physics.DegToRad
 
 	// referenceAuthorityMargin — какую долю располагаемого углового
 	// ускорения раскладчику разрешено расходовать на ведение опоры.
@@ -3492,7 +3633,7 @@ func (b *Booster) coastOffsetDemand(nav orbit.NavState, mach float64) float64 {
 	if !(t > 0) {
 		return 0
 	}
-	mass := b.dryMass() + b.state.FuelMass
+	mass := b.dryMass() + b.sensedFuelMass
 	side := b.Config.FirstStageLength * b.Config.Diameter
 	scale := nav.DynamicPressure * physics.CrossflowDragCoefficient * side
 	if scale <= 0 || mass <= 0 {
@@ -3741,64 +3882,115 @@ func (b *Booster) boosterCoastTarget(nav orbit.NavState, dt float64) (physics.Qu
 // на разворотном импульсе, то есть ДО Coast, куда этот остаточный спин
 // затем переносился почти без демпфирования (в разрежённых слоях управлять
 // нечем) и мешал всему последующему участку вплоть до посадочного импульса.
-// boostbackMissVector возвращает горизонтальный (East/North, местные оси
-// nav.Frame в ТЕКУЩЕЙ позиции) вектор промаха прогноза падения относительно
-// точки прицеливания, и время до этого падения (с) — общий, единожды посчитанный вход и для простого
-// "направление, уменьшающее промах" (см. её использование в updatePhase,
-// случай BoosterBoostback — сравнение РЕАЛЬНОГО направления тяги с
-// ИСТИННОЙ, ещё не сглаженной целью), и для rate-aware закона наведения
-// (boostbackAccelCommand). ok=false — прогноз не сошёлся, или поправка
-// выродилась (промах <1 м, шум близ самого минимума).
-func (b *Booster) boostbackMissVector(nav orbit.NavState) (miss physics.Vec3, flightTime float64, ok bool) {
-	// Прогноз — ТОТ ЖЕ САМЫЙ, по которому живёт план возврата
-	// (planMissVector): та же модель спуска, та же точка прицеливания.
-	//
-	// Раньше здесь стоял свой расчёт, и он отличался от планового двумя
-	// вещами. Во-первых, углом атаки: разворот считал спуск по ТЕКУЩЕЙ
-	// ориентации корпуса (coastAngleOfAttack), план — строго торцом (180°).
-	// Во-вторых, целью: разворот целился в launchTarget, план — в
-	// landingGroundAimPoint.
-	//
-	// Два прогноза давали два разных ответа на один вопрос «куда упадём»,
-	// и разворотный импульс честно доводил до нуля СВОЙ. Замерено на трёх
-	// зёрнах: в момент передачи управления пассивному участку его
-	// собственное условие остановки уже выполнено (остаточная потребная
-	// коррекция меньше того, что камеры могут выдать одним импульсом
-	// тяги, — порядка 4 м/с, то есть около 600 м по точке падения), а
-	// планировщик коаста в ту же секунду видит промах 1856-2116 м. Разницу
-	// втрое рули пассивного участка потом не отыгрывают: за весь спуск они
-	// снимают около десятой доли, работая при этом на упоре.
-	//
-	// Исправлять расхождение подгонкой коэффициентов бессмысленно: пока
-	// прогнозов два, любой из них можно занулить, не приблизившись к
-	// площадке. Поэтому расчёт здесь ровно один, общий, и вопрос «куда
-	// упадём» имеет ровно один ответ на всём возврате.
-	east, north, magnitude, ft := b.planMissVector(nav)
-	if math.IsNaN(magnitude) || math.IsNaN(ft) {
-		return physics.Vec3{}, 0, false
+// boostbackHandoverErrors возвращает два краевых условия в зоне
+// связи башни: промах по позиции и остаточную горизонтальную
+// скорость. Один прогноз кэшируется на физический такт и используется
+// наведением, выбором группы, газом и отсечкой.
+func (b *Booster) boostbackHandoverErrors(nav orbit.NavState) (miss, velocity physics.Vec3,
+	flightTime float64, ok bool,
+) {
+	if b.boostbackPredictionAt == b.elapsed {
+		return b.boostbackPredictionMiss, b.boostbackPredictionVelocity,
+			b.boostbackPredictionTime, b.boostbackPredictionOK
 	}
-	if magnitude <= 1.0 {
-		return physics.Vec3{}, ft, false
+	b.boostbackPredictionAt = b.elapsed
+
+	intercept, found := b.predictCoastIntercept(nav, towerLinkAltitude, 0,
+		b.ignitionAlignDelay(nav))
+	if !found {
+		b.boostbackPredictionOK = false
+		return physics.Vec3{}, physics.Vec3{}, 0, false
 	}
-	return nav.Frame.East.Scale(east).Add(nav.Frame.North.Scale(north)), ft, true
+	targetGeo := b.landingGroundAimPoint()
+	targetGeo.Altitude = towerLinkAltitude
+	target := physics.GeodeticToECEF(targetGeo)
+	futureTime := b.elapsed + intercept.FlightTime
+	delta := physics.ECIToECEF(intercept.Position, futureTime).Sub(target)
+	local := physics.NewLocalFrame(target)
+	east, north, _ := local.Decompose(delta)
+	miss = nav.Frame.East.Scale(east).Add(nav.Frame.North.Scale(north))
+
+	groundVelocity := intercept.Velocity.Sub(physics.CorotatingVelocity(intercept.Position))
+	groundECEF := physics.ECIToECEF(groundVelocity, futureTime)
+	ve, vn, _ := local.Decompose(groundECEF)
+	velocity = nav.Frame.East.Scale(ve).Add(nav.Frame.North.Scale(vn))
+
+	b.boostbackPredictionMiss = miss
+	b.boostbackPredictionVelocity = velocity
+	b.boostbackPredictionTime = intercept.FlightTime
+	b.boostbackPredictionOK = true
+	return miss, velocity, intercept.FlightTime, true
 }
 
-// boostbackNaturalDir возвращает единичный вектор НАВСТРЕЧУ промаху (если
-// прогноз садится восточнее цели, направление тянет на запад, и т.д.) —
-// используется ТОЛЬКО updatePhase (случай BoosterBoostback) как чистый,
-// без учёта скорости закрытия, признак "помогает ли ТЕКУЩЕЕ направление
-// тяги в принципе" при оценке тренда прогнозируемого промаха — сравнение
-// с этим направлением, а не со сглаженным b.boostbackCommandedDir: в первые
-// такты после инициализации (см. boostbackTarget) commandedDir нарочно
-// совпадает с ТЕКУЩЕЙ ориентацией корпуса и ещё не отражает, куда на самом
-// деле нужно давить тягой, так что сравнение с ним было бы тождественно
-// "выровнено" независимо от того, помогает ли тяга в действительности.
+// boostbackNaturalDir — тот же трёхмерный вектор, по которому затем
+// строится цель корпуса. Проверка переворота больше не сравнивает тягу
+// с одной лишь горизонтальной частью команды.
 func (b *Booster) boostbackNaturalDir(nav orbit.NavState) (physics.Vec3, bool) {
-	miss, _, ok := b.boostbackMissVector(nav)
-	if !ok {
+	command := b.boostbackUnconstrainedAccelCommand(nav)
+	if command.Norm() <= 1e-9 {
 		return physics.Vec3{}, false
 	}
-	return miss.Scale(-1 / miss.Norm()), true
+	return command.Unit(), true
+}
+
+// boostbackAlignmentError returns the angle between where the engines are
+// ACTUALLY pointed right now (sensedThrustDirection) and where guidance
+// currently wants them pointed (boostbackAccelCommand's direction), rad.
+//
+// This is the gap that boostbackThrottle throttles down on. It is not the
+// same lag as boostbackAlignedCos (that one gates ignition of the full group
+// at the START of the burn, comparing thrust to the natural direction) nor
+// the same as advanceReference's reference-tracking error (that one measures
+// body-vs-reference, a SMOOTHED intermediate target). This measures body vs.
+// the RAW, unsmoothed demand — the two lags stack (reference governor lag
+// plus body-tracking lag), and it is their sum that wastes thrust in the
+// wrong direction while the body is still turning to catch up.
+func (b *Booster) boostbackAlignmentError(nav orbit.NavState) (float64, bool) {
+	command := b.boostbackAccelCommand(nav)
+	if command.Norm() <= 1e-9 {
+		return 0, false
+	}
+	actual := b.sensedThrustDirection()
+	if actual.Norm() <= 1e-9 {
+		return 0, false
+	}
+	cos := physics.Clamp(actual.Unit().Dot(command.Unit()), -1, 1)
+	return math.Acos(cos), true
+}
+
+const (
+	// boostbackAlignFullDeg — below this misalignment, guidance gets the
+	// full requested translational throttle.
+	boostbackAlignFullDeg = 10.0
+
+	// boostbackAlignZeroDeg — at or above this misalignment, translational
+	// throttle (beyond the attitude-authority floor below) is fully
+	// withheld: firing hard while pointed this far from the demand only
+	// buys unwanted Δv in the wrong direction, not useful acceleration.
+	//
+	// Measured on seed 1: the body took ~7 s to swing from ~100° to ~175°
+	// off vertical after the horizontal task called itself done (along≤0),
+	// and burned at 33-36 MN essentially the whole time — adding ~289 m/s
+	// of vx that was never asked for. That swing is exactly the window this
+	// gate is meant to throttle down.
+	boostbackAlignZeroDeg = 35.0
+
+	// boostbackAllowedCrossAccel — the harmful (perpendicular-to-demand)
+	// acceleration this gate tolerates even at full available thrust, m/s².
+	// A direct cap on the actual damage (see boostbackAlignmentError's
+	// doc), on top of the smoothstep above: the smoothstep alone scales
+	// total throttle by angle, but at large available accel (33-camera
+	// group) even a throttled fraction can still push several m/s² sideways.
+	// Not measured yet — first candidate for retuning once
+	// deltaVxSinceAlongZero is back from a real run.
+	boostbackAllowedCrossAccel = 2.0
+)
+
+// smoothstep is the standard cubic Hermite ease used by the alignment gate
+// below: 0 at or below edge0, 1 at or above edge1, smooth in between.
+func smoothstep(edge0, edge1, x float64) float64 {
+	t := physics.Clamp((x-edge0)/(edge1-edge0), 0, 1)
+	return t * t * (3 - 2*t)
 }
 
 // boostbackAlignedCos — косинус угла, начиная с которого тяга считается
@@ -3840,150 +4032,140 @@ func (b *Booster) minThrottle() float64 {
 	return b.Config.FirstStage.MinThrottle
 }
 
-// boostbackAvailableAccel возвращает общий бюджет ускорения (м/с²), которым
-// распоряжается boostbackAccelCommand на оба канала (горизонтальный снос и
-// вертикальный — апоцентр, см. boostbackVerticalAccelCommand) сразу, — доля
-// (landingDecelBudget, тот же коэффициент запаса, что и у вертикального
-// профиля посадочного импульса: реальная тяга время от времени проседает
-// ниже уставки сама по себе, и запас не даёт этим просадкам обернуться
-// потерей управляемости) от максимума ТЕКУЩЕЙ группы камер на ТЕКУЩЕЙ массе.
+// boostbackAvailableAccel — физический максимум текущей группы камер.
+// Динамика клапанов, камер и турбонасосов уже моделируется propulsion,
+// поэтому дополнительный произвольный коэффициент здесь искажал переходы
+// 33→13→5 и не давал использовать реальную располагаемую тягу.
 func (b *Booster) boostbackAvailableAccel(nav orbit.NavState) float64 {
-	mass := b.dryMass() + b.state.FuelMass
+	mass := b.dryMass() + b.sensedFuelMass
 	if mass <= 0 {
 		return 0
 	}
 	perEngine := vehicle.ThrustAtAltitude(b.Config.FirstStage, physics.Atmosphere(nav.Altitude).Pressure)
-	aMax := perEngine * float64(b.propulsion.Commissioned) / mass
-	return landingDecelBudget * aMax
+	return perEngine * float64(b.propulsion.Commissioned) / mass
 }
 
-// boostbackAccelCommand возвращает требуемое ГОРИЗОНТАЛЬНОЕ ускорение
-// (м/с², местные оси nav.Frame) — Stage 4.15: та же форма закона, что уже
-// работает для ВЕРТИКАЛЬНОГО канала посадочного импульса
-// (landingRequiredThrust: гладкий профиль v(h)=√(vt²+2·decel·h), гасящий
-// разрыв между "нужно тормозить" и "долетели"), перенесённая на
-// ГОРИЗОНТАЛЬНУЮ задачу "долететь до launchTarget с нулевой скоростью
-// закрытия" — с той же самой физической интерпретацией: величина текущей
-// горизонтальной ошибки положения (landingHorizontalPositionError) играет
-// роль "высоты", а ЖЕЛАЕМАЯ скорость приближения к цели — роль ЖЕЛАЕМОЙ
-// вертикальной скорости на этой высоте.
-//
-// targetSpeed=√(2·aAvail·d) — та же кинематика тормозного пути, что и в
-// landingRequiredThrust (aAvail — boostbackAvailableAccel), а не подобранная
-// на глаз: скорость, с которой ЕЩЁ можно погасить оставшееся расстояние d
-// до нуля, не превышая располагаемое замедление. Обратная связь —
-// gain·(факт-цель), тот же коэффициент landingFeedbackGain, что и у
-// вертикального канала (тот же смысл: не гнаться за целью резче, чем
-// собственная погрешность привода/турбонасоса всё равно позволяет
-// удержать).
-//
-// Первые две версии этой правки (Stage 4.15) пробовали строить закон по
-// ПРОГНОЗИРУЕМОЙ точке падения (boostbackMissVector) — либо через
-// constant-jerk краевую задачу x(T)=0,v(T)=0 (см. историю
-// landingHorizontalAccelDemand в её старом виде), либо через прямое
-// пропорциональное затухание самого прогноза. Обе версии на практике гнали
-// разворотный импульс к тому, чтобы ТЕКУЩАЯ (position,velocity) сама
-// составляла корректную баллистическую траекторию перехвата цели — то есть
-// требовали НАБРАТЬ горизонтальную скорость, достаточную для попадания при
-// полностью безмоторном падении с текущей (обычно ещё большой) высоты, а
-// не малую скорость на конец импульса. Диагностика (Stage 4.15) измерила
-// это буквально: прогнозируемый промах монотонно и без овершута падал почти
-// до нуля (224930→304 м), а горизонтальная скорость при этом не гасла, а
-// РОСЛА (25→543 м/с) — потому что именно такая (растущая) скорость и
-// нужна для баллистического перехвата издалека. Реальному Boostback это не
-// нужно: посадочный импульс (не Boostback) отдельно гасит остаточный снос
-// перед касанием, а лишний накопленный снос — то, что вместо него
-// приходится гасить топливом позже, без выигрыша. Закон ниже, наоборот,
-// целится в СКОРОСТЬ, соразмерную ОСТАВШЕМУСЯ расстоянию при располагаемом
-// замедлении, — она естественно (как и v(h) вертикального канала) убывает к
-// нулю по мере приближения, а не растёт.
-func (b *Booster) boostbackAccelCommand(nav orbit.NavState) physics.Vec3 {
-	aAvail := b.boostbackAvailableAccel(nav)
-
-	// Апоцентр — в приоритете перед горизонтальным сносом: снос, недогашенный
-	// сейчас, ещё можно доправить позже (Coast под рулями, посадочный
-	// импульс), а апоцентр, которому не хватило тяги в разворотном импульсе,
-	// уже ничем после не наверстать (см. историю boostbackVerticalAccelCommand).
-	// Поэтому горизонтальный канал строит свой кинематический профиль не на
-	// полном бюджете, а на остатке от вертикального — при недостатке тяги
-	// снос временно тормозится слабее, а не наравне с апоцентром.
-	//
-	// Пропорциональное деление бюджета (без приоритета) пробовалось и
-	// отброшено: апоцентр сходится МЕДЛЕННЕЕ (меньше бюджета достаётся ему
-	// сразу), манёвр в целом получается ДОЛЬШЕ (T+309с против T+246с на
-	// тех же зёрнах), а не короче.
-	vertical := b.boostbackVerticalAccelCommand(nav)
-	verticalVec := nav.Frame.Up.Scale(vertical)
-
-	remaining := aAvail - math.Abs(vertical)
-	if remaining < 0 {
-		remaining = 0
-	}
-
-	dv, ok := b.boostbackVelocityToGain(nav)
+// boostbackHorizontalAccelCommand формирует команду короткого импульса по
+// прогнозируемому промаху на высоте towerLinkAltitude. Единый прогноз
+// пересчитывается на каждом физическом такте.
+func (b *Booster) boostbackHorizontalAccelCommand(nav orbit.NavState) physics.Vec3 {
+	deltaV, ok := b.boostbackHorizontalVelocityToGain(nav)
 	if !ok {
-		return verticalVec
+		return physics.Vec3{}
 	}
-
-	// Запрашивать больше, чем можно израсходовать за одну постоянную времени
-	// отклика тяги, бессмысленно: привод всё равно не успеет снять команду,
-	// и остаток уйдёт в перелёт. Отсюда и форма: полный располагаемый бюджет,
-	// пока коррекция велика, и пропорциональное затухание, когда она
-	// сравнима с тем, что даёт один такт отклика.
-	need := dv.Norm()
-	accel := math.Min(remaining, need/throttleFilterTime)
-
-	horizontal := dv.Scale(accel / need)
-	return horizontal.Add(verticalVec)
+	return deltaV.Scale(1 / throttleFilterTime)
 }
 
-// boostbackVelocityToGain возвращает горизонтальную поправку скорости (м/с,
-// оси nav.Frame), после которой БАЛЛИСТИЧЕСКОЕ падение привело бы ступень
-// на площадку, и признак того, что прогноз вообще посчитан.
-//
-// Это и есть физически верная цель разворотного импульса, и формулируется
-// она в одну строку: сместить прогнозируемую точку падения на величину
-// промаха. В первом приближении смещение точки падения линейно по добавке
-// горизонтальной скорости с коэффициентом, равным времени баллистического
-// полёта, — отсюда Δv = −промах/время.
-//
-// Прежний закон целился не туда, и это стоило манёвра целиком. Он строил
-// профиль торможения targetSpeed=√(2·a·d) — скорость, с которой ЕЩЁ можно
-// погасить оставшееся расстояние d располагаемым замедлением a, — тот же
-// профиль, что ведёт вертикальный канал посадочного импульса. Для посадки
-// он верен: там ступень действительно тормозит тягой до самого касания.
-// Для разворотного импульса он неверен по существу: после его окончания
-// ступень летит БЕЗ ТЯГИ около двухсот секунд, и тормозить оставшиеся
-// десятки километров ей нечем. Разница не количественная: при d≈37 км и
-// a≈18 м/с² профиль требовал скорости сближения 1150 м/с — измеренный
-// результат ровно такой и был (закрытие −931 м/с, прогнозируемый промах
-// 151 км уже по другую сторону площадки, топливо израсходовано на 579 т
-// из 900).
-//
-// Возражение, из-за которого целиться в точку падения когда-то отвергли
-// («так разворотный импульс НАБИРАЕТ горизонтальную скорость, а гасить её
-// потом посадочному»), фактически верно и неустранимо: вернуться к площадке,
-// не имея скорости в её сторону, нельзя. Оно перестало быть возражением,
-// когда посадочный импульс научился целиться (см. booster_gfold.go): снос,
-// с которым ступень приходит к площадке, для G-FOLD — обычное начальное
-// условие задачи, а не помеха.
-//
-// Известное упрощение: прогноз баллистический, без сопротивления, и потому
-// систематически переоценивает дальность (см. predictBallisticImpact).
-// Занулённый по нему промах означает недолёт на величину этой переоценки —
-// единицы километров вместо шести десятков, и это уже тот масштаб, который
-// посадочный импульс отрабатывает штатно.
-func (b *Booster) boostbackVelocityToGain(nav orbit.NavState) (physics.Vec3, bool) {
-	miss, flightTime, ok := b.boostbackMissVector(nav)
-	if !ok || flightTime <= 0 {
+// boostbackReturnDirection returns the separation-to-tower bearing in the
+// current inertial frame. The bearing is stored in ECEF, so Earth rotation
+// cannot slowly turn it away from the launch site.
+func (b *Booster) boostbackReturnDirection(nav orbit.NavState) physics.Vec3 {
+	if b.boostbackReturnECEF == (physics.Vec3{}) {
+		target := physics.GeodeticToECEF(b.landingGroundAimPoint())
+		position := physics.ECIToECEF(nav.Position, b.elapsed)
+		frame := physics.NewLocalFrame(target)
+		east, north, _ := frame.Decompose(target.Sub(position))
+		b.boostbackReturnECEF = frame.East.Scale(east).
+			Add(frame.North.Scale(north)).Unit()
+	}
+	dir := physics.ECEFToECI(b.boostbackReturnECEF, b.elapsed)
+	dir = dir.Sub(nav.Frame.Up.Scale(dir.Dot(nav.Frame.Up)))
+	return dir.Unit()
+}
+
+// boostbackHorizontalVelocityToGain converts the shared coast prediction into
+// an impulsive correction. Its tower-directed component may only decrease to
+// zero. A negative component means the predicted coast has crossed the target;
+// reversing it caused the large S-turn visible in the previous telemetry.
+// Crossrange correction for wind remains available inside a 15-degree cone.
+func (b *Booster) boostbackHorizontalVelocityToGain(nav orbit.NavState) (physics.Vec3, bool) {
+	miss, _, flightTime, ok := b.boostbackHandoverErrors(nav)
+	if !ok || flightTime <= 1 {
 		return physics.Vec3{}, false
 	}
-	return miss.Scale(-1 / flightTime), true
+
+	raw := miss.Scale(-1 / flightTime)
+	returnDir := b.boostbackReturnDirection(nav)
+	along := raw.Dot(returnDir)
+
+	// Actuator-lag lookahead: only meaningful once the burn is actually
+	// underway (pre-alignment "along" is a much larger, different-purpose
+	// correction — see boostbackNaturalDir/hotStageFlipKick). If the raw,
+	// un-anticipated along still looks positive, check whether the slew
+	// guidance is about to command — reorienting to pure vertical, which
+	// takes several seconds at the gated throttle — would by itself carry
+	// the impact point past the target before the body even finishes
+	// turning. If so, there is nothing to gain by waiting for the real
+	// along to cross zero on its own: the slew's own lag will add exactly
+	// that overshoot. See booster_slew_predict.go.
+	if along > 0 && !math.IsNaN(b.boostbackBurnStart) {
+		if impactAfterSlew, _, ok := b.predictImpactAfterSlew(nav); ok && impactAfterSlew <= 0 {
+			along = 0
+		}
+	}
+	if along <= 0 {
+		return physics.Vec3{}, true
+	}
+
+	cross := raw.Sub(returnDir.Scale(along))
+	const maxCrossAngle = 15 * physics.DegToRad
+	maxCross := along * math.Tan(maxCrossAngle)
+	if crossNorm := cross.Norm(); crossNorm > maxCross && crossNorm > 0 {
+		cross = cross.Scale(maxCross / crossNorm)
+	}
+	return returnDir.Scale(along).Add(cross), true
 }
 
-// boostbackVerticalAccelCommand возвращает требуемое ВЕРТИКАЛЬНОЕ (по
-// nav.Frame.Up, т.е. вдоль радиуса — м/с², отрицательное значит "гасить
-// подъём") ускорение разворотного импульса, нужное для того, чтобы плановый
+func (b *Booster) boostbackUnconstrainedAccelCommand(nav orbit.NavState) physics.Vec3 {
+	// Ни один из каналов не имеет здесь безусловного приоритета над другим:
+	// у обоих есть цена ошибки (апоцентр её потом нечем наверстать, снос —
+	// можно доправить позже, но ценой топлива и точности G-FOLD), и делить
+	// между ними бюджет заранее, до того как известно, СКОЛЬКО тяги вообще
+	// есть, — значит гарантированно обездоливать один из них в конце
+	// импульса, когда группа камер уже сократилась (33→13→5), а команда
+	// одного из каналов ещё велика. Здесь возвращается НЕКОНСТРАИНТНАЯ сумма
+	// обеих потребностей; boostbackAccelCommand ниже отдельно приводит её к
+	// физическому бюджету текущей группы ПРОПОРЦИОНАЛЬНЫМ сжатием — доли
+	// каналов друг относительно друга сохраняются, ни один не обнуляется
+	// целиком, пока у него остаётся ненулевая потребность.
+	//
+	// Раньше здесь стоял конус в 30° от ГОРИЗОНТАЛЬНОЙ команды — вертикальный
+	// канал схлопывался вместе с ней к концу манёвра, ровно когда апоцентр
+	// ещё требовал правки (промах почти закрыт, значит горизонтальная
+	// команда мала, значит и вертикальной почти не остаётся). Затем — жёсткий
+	// приоритет вертикали над горизонталью: тот чинил апоцентр, но на
+	// коротком бюджете конечной пятёрки камер выедал ВЕСЬ бюджет и оставлял
+	// горизонтальному нулю — измеренный результат: промах на приводнении
+	// 18.8 км при остатке топлива 192 т (тяги хватало бы на оба канала).
+	vertical := nav.Frame.Up.Scale(b.boostbackVerticalAccelCommand(nav))
+	horizontal := b.boostbackHorizontalAccelCommand(nav)
+	return horizontal.Add(vertical)
+}
+
+func (b *Booster) boostbackAccelCommand(nav orbit.NavState) physics.Vec3 {
+	command := b.boostbackUnconstrainedAccelCommand(nav)
+	available := b.boostbackAvailableAccel(nav)
+	if need := command.Norm(); need > available && need > 0 {
+		return command.Scale(available / need)
+	}
+	return command
+}
+
+// boostbackVelocityToGain переводит остаточную связанную команду в эквивалентный
+// импульс за одну постоянную времени двигательной установки. По нему конечная
+// пятёрка опережает отсечку на физический хвост выключения камер.
+func (b *Booster) boostbackVelocityToGain(nav orbit.NavState) (physics.Vec3, bool) {
+	horizontal, ok := b.boostbackHorizontalVelocityToGain(nav)
+	if !ok {
+		return physics.Vec3{}, false
+	}
+	vertical := nav.Frame.Up.Scale(b.boostbackVerticalVelocityToGain(nav))
+	return horizontal.Add(vertical), true
+}
+
+// boostbackVerticalVelocityToGain возвращает требуемую ВЕРТИКАЛЬНУЮ
+// поправку скорости (по nav.Frame.Up, отрицательное значит "гасить подъём"),
+// нужную для того, чтобы плановый
 // апоцентр дуги возврата не превышал Config.BoosterTargetApoapsis (см. её
 // комментарий и IFT-14).
 //
@@ -4012,7 +4194,7 @@ func (b *Booster) boostbackVelocityToGain(nav orbit.NavState) (physics.Vec3, boo
 // на угловой момент h=r×v (радиальная составляющая параллельна r и не
 // участвует в произведении) — апоцентр меняется от неё монотонно через
 // энергию, поэтому поиск корректен без дополнительных оговорок.
-func (b *Booster) boostbackVerticalAccelCommand(nav orbit.NavState) float64 {
+func (b *Booster) boostbackVerticalVelocityToGain(nav orbit.NavState) float64 {
 	target := b.Config.BoosterTargetApoapsis
 	if target <= 0 {
 		return 0
@@ -4058,7 +4240,52 @@ func (b *Booster) boostbackVerticalAccelCommand(nav orbit.NavState) float64 {
 		targetVert = lo
 	}
 
-	return -landingFeedbackGain * (vertical - targetVert)
+	return -(vertical - targetVert)
+}
+
+// boostbackVerticalAccelCommand распределяет только необходимую поправку
+// апогея на оставшееся штатное время бустбэка. Раньше коэффициент посадочного
+// регулятора пытался снять всю ошибку за полсекунды: 33 камеры почти отвесно
+// били вниз, апогей 95 км превращался в 84 км, а горизонтальному возврату не
+// хватало тяги. Здесь горизонтальный и вертикальный каналы используют разные
+// физические горизонты: короткий отклик камер для разворота скорости и всё
+// оставшееся окно импульса для плавного формирования апогея.
+//
+// Исключение — когда горизонтальному каналу уже нечего просить (сошёлся или
+// признал коррекцию бесполезной, см. boostbackHorizontalVelocityToGain).
+// «Оставшееся окно» тогда — фикция: апогейная тяга всё равно продолжает
+// работать (законно, апоцентр ещё не в норме), но КАЖДАЯ секунда такой тяги
+// меняет полное время падения, а с ним — прогнозируемую точку приземления,
+// от которой горизонтальный канал уже отказался её поправлять. Растянутая
+// на десятки секунд на слабой группе камеров, эта раскачка меряна: промах
+// 2 км тут же после схождения горизонтали разъезжался до 47 км за семь
+// секунд на тринадцати камерах и садился обратно на 16 км только к самому
+// концу импульса (T+132…T+175 на зерне 1). Как только горизонтали нечего
+// просить, вертикаль просит поправку за минимальное время отклика, а не за
+// всё оставшееся окно, — импульс заканчивается раньше, и раскачивать
+// горизонтальный прогноз ему больше нечем.
+//
+// Условие на группу — не пуск лишь бы раньше, а защита от повторения ИМЕННО
+// той беды из абзаца выше: пока не пройден даунселект с полных 33 камер,
+// «минимальное время отклика» означало бы просить у 33 камер мгновенную
+// поправку — ровно тот отвесный удар, ради которого и завели растянутое
+// окно. У 13 и 5 камер располагаемая тяга сама ограничивает скорость
+// поправки, и forcing minimumResponse безопасен.
+func (b *Booster) boostbackVerticalAccelCommand(nav orbit.NavState) float64 {
+	remaining := boostbackTotalDuration
+	if !math.IsNaN(b.boostbackBurnStart) {
+		remaining = boostbackTotalDuration - (b.elapsed - b.boostbackBurnStart)
+	}
+	const minimumResponse = 5.0
+	remaining = math.Max(minimumResponse, remaining)
+
+	if b.propulsion.Commissioned < boosterBoostbackFull {
+		if dv, ok := b.boostbackHorizontalVelocityToGain(nav); !ok || dv.Norm() < 1e-6 {
+			remaining = minimumResponse
+		}
+	}
+
+	return b.boostbackVerticalVelocityToGain(nav) / remaining
 }
 
 func (b *Booster) boostbackTarget(nav orbit.NavState, dt float64) (physics.Quaternion, physics.Attitude) {
@@ -4093,33 +4320,77 @@ func (b *Booster) boostbackTarget(nav orbit.NavState, dt float64) (physics.Quate
 // его направить — жечь на полную независимо от этого значило бы всегда
 // перегонять требуемую (x,v)→(0,0) траекторию мимо цели (см. историю
 // boostbackAccelCommand).
-func (b *Booster) boostbackThrottle(nav orbit.NavState) float64 {
-	// Пока корпус не развернулся, камеры держатся на НИЖНЕМ ПРЕДЕЛЕ
-	// дросселирования — не выше и не ниже.
-	//
-	// Не выше: тяга в эти секунды направлена почти навстречу нужной
-	// коррекции, и всё, что сверх предела, тратится во вред (см.
-	// boostbackBurnStart — измеренные 684 м/с).
-	//
-	// Не ниже (в частности, не ноль): качание камер — единственный источник
-	// момента, способного развернуть ступень. Газоотвода на это не хватает
-	// на два порядка: 2.5e5 Н·м против момента инерции порядка 5e8 кг·м²
-	// дают 5e-4 рад/с², то есть разворот на полтора радиана занял бы больше
-	// полутора минут (проверено: при нулевой уставке ступень за пятьдесят
-	// восемь секунд довернулась с косинуса −0.61 всего до −0.43 и продолжала
-	// удаляться от площадки со скоростью 770 м/с).
-	if math.IsNaN(b.boostbackBurnStart) {
-		return b.minThrottle()
-	}
+// boostbackThrottleBreakdown is boostbackThrottle's computation, exposed so
+// the boostback trace (logBoostbackTrace) can report the same requested vs.
+// alignment-limited throttle and angle error the controller actually acted
+// on, instead of re-deriving an approximation.
+type boostbackThrottleBreakdown struct {
+	Requested  float64 // translational throttle guidance asked for, 0..1
+	Aligned    float64 // what boostbackThrottle actually returns, 0..1
+	AngleDeg   float64 // boostbackAlignmentError, degrees
+	AngleValid bool
+}
 
+func (b *Booster) boostbackThrottleBreakdown(nav orbit.NavState) boostbackThrottleBreakdown {
 	perEngine := vehicle.ThrustAtAltitude(b.Config.FirstStage, physics.Atmosphere(nav.Altitude).Pressure)
 	available := perEngine * float64(b.propulsion.Commissioned)
 	if available <= 0 {
-		return 1.0
+		return boostbackThrottleBreakdown{Requested: 1, Aligned: 1}
 	}
-	mass := b.dryMass() + b.state.FuelMass
-	required := b.boostbackAccelCommand(nav).Norm() * mass
-	return physics.Clamp(required/available, 0, 1)
+	mass := b.dryMass() + b.sensedFuelMass
+	requested := physics.Clamp(b.boostbackAccelCommand(nav).Norm()*mass/available, 0, 1)
+
+	angleErr, ok := b.boostbackAlignmentError(nav)
+	if !ok {
+		return boostbackThrottleBreakdown{Requested: requested, Aligned: requested}
+	}
+
+	// Alignment-aware translational throttle: firing hard while the engines
+	// are still pointed well away from the current demand does not buy
+	// useful acceleration, it buys Δv perpendicular to the demand — see
+	// boostbackAlignmentError's doc for the measured 289 m/s this cost on
+	// seed 1. Two gates, not one:
+	//
+	//  1. A smoothstep on the angle itself: full throttle inside
+	//     boostbackAlignFullDeg, none beyond boostbackAlignZeroDeg.
+	//  2. A direct cap on the harmful (perpendicular) acceleration
+	//     (boostbackAllowedCrossAccel): the angle gate alone scales BOTH
+	//     the useful and the harmful component by the same factor, so at
+	//     high available thrust (the 33-camera group) a throttled fraction
+	//     can still push several m/s² sideways. This bounds that directly.
+	//
+	// Neither gate is allowed to starve the attitude loop itself: the same
+	// 13 cameras that push the booster also gimbal it, so cutting throttle
+	// to zero on a big angle error would cut the very torque needed to
+	// close that error, and the error would then stay open even longer.
+	// minThrottle() is the actual floor already imposed by the engines
+	// (below it a running chamber does not throttle further, see
+	// PropulsionSystem) — asking for less buys nothing extra, so it is
+	// also the natural floor for translational throttle here.
+	//
+	// The formula itself lives in boostbackAlignmentThrottle
+	// (booster_slew_predict.go) so the slew predictor can apply the exact
+	// same gate to its own evolving angle error without calling back into
+	// this function's live-nav-dependent inputs.
+	aligned := boostbackAlignmentThrottle(angleErr, requested, available, mass, b.minThrottle())
+	return boostbackThrottleBreakdown{
+		Requested:  requested,
+		Aligned:    aligned,
+		AngleDeg:   angleErr * physics.RadToDeg,
+		AngleValid: true,
+	}
+}
+
+func (b *Booster) boostbackThrottle(nav orbit.NavState) float64 {
+	// До выравнивания тринадцать центральных камер работают на полном газе.
+	// Это сохраняет примерно ту же поступательную тягу, которую в прошлом
+	// полёте давали 33 камеры на минимуме, но увеличивает доступный TVC-момент
+	// в 2.5 раза. Поэтому корпус переворачивается быстрее, не получая лишней
+	// тяги от двадцати неуправляемых наружных камер по старому курсу.
+	if math.IsNaN(b.boostbackBurnStart) {
+		return 1
+	}
+	return b.boostbackThrottleBreakdown(nav).Aligned
 }
 
 // throttleCommand возвращает уставку тяги для текущей фазы.
@@ -4161,7 +4432,7 @@ func (b *Booster) dragDecel(nav orbit.NavState) float64 {
 	if speed < 1 || nav.DynamicPressure <= 0 {
 		return 0
 	}
-	mass := b.dryMass() + b.state.FuelMass
+	mass := b.dryMass() + b.sensedFuelMass
 	if mass <= 0 {
 		return 0
 	}
@@ -4213,7 +4484,7 @@ func (b *Booster) landingDragDecel(nav orbit.NavState) float64 {
 	if speed < 1 || nav.DynamicPressure <= 0 {
 		return 0
 	}
-	mass := b.dryMass() + b.state.FuelMass
+	mass := b.dryMass() + b.sensedFuelMass
 	if mass <= 0 {
 		return 0
 	}
@@ -4546,6 +4817,7 @@ func (b *Booster) updateAttitude(dt float64, targetQ physics.Quaternion, target 
 		EngineRingRadius:  cfg.EngineRingRadius,
 		Controllable:      thrust > 0,
 		AeroStable:        tailFirstInFlow(b.attitude.Orientation, nav.AirRelativeVelocity),
+		AggressiveSlew:    b.phase == BoosterBoostback,
 		Engines:           engines,
 	})
 
@@ -4696,6 +4968,12 @@ type BoosterTelemetry struct {
 	// HorizontalVelocity — модуль горизонтальной (относительно поверхности)
 	// составляющей скорости, м/с (см. landingHorizontalVelocity, Stage 4.4).
 	HorizontalVelocity float64 `json:"horizontalVelocity,omitempty"`
+
+	// TowerClosingVelocity is the signed horizontal component toward the
+	// tower: positive means approach, negative means the booster is moving
+	// away. The unsigned horizontal speed alone cannot expose a crossrange or
+	// outbound leg.
+	TowerClosingVelocity float64 `json:"towerClosingVelocity,omitempty"`
 
 	// HorizontalPositionError — модуль горизонтальной ошибки положения
 	// относительно launchTarget, м (см. landingHorizontalPositionError,
@@ -4989,7 +5267,13 @@ func boosterTelemetry(b *Booster, elapsed float64) *BoosterTelemetry {
 
 	// HorizontalPositionError (Stage 4.12) — только Frame нужен из
 	// NavState, остальные поля landingHorizontalPositionError не читает.
-	horizontalPositionError := b.landingHorizontalPositionError(orbit.NavState{Frame: frame}).Norm()
+	positionError := b.landingHorizontalPositionError(orbit.NavState{Frame: frame})
+	horizontalPositionError := positionError.Norm()
+	towerClosingVelocity := 0.0
+	horizontalGround := frame.East.Scale(ge).Add(frame.North.Scale(gn))
+	if positionError.Norm() > 1e-9 {
+		towerClosingVelocity = -horizontalGround.Dot(positionError.Unit())
+	}
 
 	tiltFromUp := func(v physics.Vec3) float64 {
 		if v.Norm() < 1e-9 {
@@ -5077,6 +5361,7 @@ func boosterTelemetry(b *Booster, elapsed float64) *BoosterTelemetry {
 		StoppingMargin:  b.landingStoppingMarginLast,
 
 		HorizontalVelocity:       horizontalSpeed,
+		TowerClosingVelocity:     towerClosingVelocity,
 		HorizontalPositionError:  horizontalPositionError,
 		BodyTilt:                 bodyTilt,
 		TargetTilt:               targetTilt,

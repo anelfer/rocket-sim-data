@@ -60,6 +60,11 @@ type TrajectoryPoint struct {
 	// Downrange — расстояние по поверхности до точки посадки, м.
 	Downrange float64 `json:"dr"`
 
+	// AlongTrack is the signed displacement along the booster's outbound
+	// course. It becomes negative after crossing the target; Downrange remains
+	// the unsigned miss magnitude.
+	AlongTrack float64 `json:"along"`
+
 	Phase string `json:"phase"`
 }
 
@@ -221,6 +226,7 @@ func RecordTrajectory(cfg vehicle.Config, seed int64, opt TrajectoryOptions) *Tr
 		if b := sim.detachedBooster(); b != nil && !booster.done {
 			bp := trajectoryPointOf(t, b.reportElapsed(t), b.state.Position, b.state.Velocity,
 				b.phase.String(), landing)
+			_, bp.AlongTrack, _ = b.landingMiss(b.state.Position, b.reportElapsed(t))
 			first := len(booster.points) == 0
 			booster.observe(t, bp, opt.Sample, run, "Бустер")
 			if first && len(booster.points) > 0 {
@@ -401,18 +407,20 @@ func trajectoryPointOf(t, stateAt float64, positionECI, velocityECI physics.Vec3
 	up := positionECI.Unit()
 	ground := velocityECI.Sub(physics.CorotatingVelocity(positionECI))
 
+	downrange := greatCircleDistance(target.Latitude, target.Longitude, geo.Latitude, geo.Longitude)
 	return TrajectoryPoint{
-		Time:      t,
-		X:         ecef.X,
-		Y:         ecef.Y,
-		Z:         ecef.Z,
-		Latitude:  geo.Latitude,
-		Longitude: geo.Longitude,
-		Altitude:  positionECI.Norm() - physics.EarthRadius,
-		Speed:     ground.Norm(),
-		Vertical:  ground.Dot(up),
-		Downrange: greatCircleDistance(target.Latitude, target.Longitude, geo.Latitude, geo.Longitude),
-		Phase:     phase,
+		Time:       t,
+		X:          ecef.X,
+		Y:          ecef.Y,
+		Z:          ecef.Z,
+		Latitude:   geo.Latitude,
+		Longitude:  geo.Longitude,
+		Altitude:   positionECI.Norm() - physics.EarthRadius,
+		Speed:      ground.Norm(),
+		Vertical:   ground.Dot(up),
+		Downrange:  downrange,
+		AlongTrack: downrange,
+		Phase:      phase,
 	}
 }
 

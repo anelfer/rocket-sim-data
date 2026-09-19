@@ -529,14 +529,22 @@ function drawHoverMarker(ctx) {
    Двумерный профиль: высота по дальности
    -------------------------------------------------------------------------- */
 
+// profileX keeps the booster coordinate signed along its original outbound
+// course. Older saved runs have only dr and keep the legacy fallback.
+function profileX(p) {
+  return Number.isFinite(p.along) ? p.along : p.dr;
+}
+
 // dataBounds2 — границы по всем данным: «весь полёт» на графике.
 function dataBounds2() {
-  let maxDr = 0, maxAlt = 0;
+  let minDr = 0, maxDr = 0, maxAlt = 0;
   for (const p of allPoints()) {
-    maxDr = Math.max(maxDr, p.dr);
+    const x = profileX(p);
+    minDr = Math.min(minDr, x);
+    maxDr = Math.max(maxDr, x);
     maxAlt = Math.max(maxAlt, p.alt);
   }
-  return { x0: 0, x1: Math.max(maxDr, 1), y0: 0, y1: Math.max(maxAlt, 1) };
+  return { x0: minDr, x1: Math.max(maxDr, minDr + 1), y0: 0, y1: Math.max(maxAlt, 1) };
 }
 
 function view2() { return S.view2 || dataBounds2(); }
@@ -588,7 +596,7 @@ function draw2d() {
   }
   ctx.fillStyle = '#8b98a9';
   ctx.fillText('высота', 6, pad.t - 3);
-  ctx.fillText('дальность до точки посадки', w - pad.r - 160, h - 6);
+  ctx.fillText('знаковая дальность вдоль курса', w - pad.r - 190, h - 6);
 
   // Всё, что рисуется по данным, обрезается областью графика: при
   // приближении трасса уходит далеко за её пределы и без обрезки залезла бы
@@ -613,7 +621,7 @@ function draw2d() {
     if (!p) continue;
     const st = EVENT_STYLE[e.kind] || EVENT_STYLE.phase;
     ctx.fillStyle = st.c;
-    ctx.beginPath(); ctx.arc(X(p.dr), Y(p.alt), 3.5, 0, 2 * Math.PI); ctx.fill();
+    ctx.beginPath(); ctx.arc(X(profileX(p)), Y(p.alt), 3.5, 0, 2 * Math.PI); ctx.fill();
     ctx.strokeStyle = '#0b0f16'; ctx.lineWidth = 1; ctx.stroke();
   }
 
@@ -622,7 +630,7 @@ function draw2d() {
     const p = arr[S.hover2.index];
     if (p) {
       ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.arc(X(p.dr), Y(p.alt), 6, 0, 2 * Math.PI); ctx.stroke();
+      ctx.beginPath(); ctx.arc(X(profileX(p)), Y(p.alt), 6, 0, 2 * Math.PI); ctx.stroke();
     }
   }
   ctx.restore();
@@ -655,21 +663,20 @@ function plot2d(ctx, pts, body, color, highlight, X, Y) {
     ctx.strokeStyle = boostbackColor(pts, i, highlight, color);
     ctx.lineWidth = inHi ? 3 : 1.8;
     ctx.beginPath();
-    ctx.moveTo(X(pts[i - 1].dr), Y(pts[i - 1].alt));
-    ctx.lineTo(X(pts[i].dr), Y(pts[i].alt));
+    ctx.moveTo(X(profileX(pts[i - 1])), Y(pts[i - 1].alt));
+    ctx.lineTo(X(profileX(pts[i])), Y(pts[i].alt));
     ctx.stroke();
   }
-  // Дальность до площадки сначала растёт, затем уменьшается, поэтому две
-  // ветви возврата могут лечь почти друг на друга. Стрелки на всём powered
-  // flip/boostback показывают направление времени без изменения данных.
+  // Стрелки на powered flip/boostback показывают направление времени. Ось X
+  // уже знаковая: пролёт через цель продолжается за ноль, не складывая путь.
   if (highlight && highlight.to > highlight.from) {
     const from = Math.max(highlight.phaseFrom + 5, 5);
     const to = Math.min(highlight.to, pts.length - 1);
     const stride = Math.max(7, Math.ceil((to - from) / 5));
     for (let i = from; i <= to; i += stride) {
       const j = Math.max(highlight.phaseFrom, i - 4);
-      const x = X(pts[i].dr), y = Y(pts[i].alt);
-      const dx = x - X(pts[j].dr), dy = y - Y(pts[j].alt);
+      const x = X(profileX(pts[i])), y = Y(pts[i].alt);
+      const dx = x - X(profileX(pts[j])), dy = y - Y(pts[j].alt);
       if (Math.hypot(dx, dy) < 3) continue;
       const angle = Math.atan2(dy, dx);
       const size = 5;
@@ -686,7 +693,7 @@ function plot2d(ctx, pts, body, color, highlight, X, Y) {
   // области графика: иначе при приближении курсор у края цеплял бы точку,
   // которой на экране нет.
   for (let i = 0; i < pts.length; i++) {
-    const x = X(pts[i].dr), y = Y(pts[i].alt);
+    const x = X(profileX(pts[i])), y = Y(pts[i].alt);
     if (x < m.pad.l || x > m.w - m.pad.r || y < m.pad.t || y > m.h - m.pad.b) continue;
     S.proj2.push({ body, i, x, y });
   }
@@ -700,7 +707,7 @@ function drawBoostbackApex2d(ctx, pts, highlight, X, Y) {
     if (pts[i].alt > pts[apex].alt) apex = i;
   }
   const p = pts[apex];
-  const x = X(p.dr), y = Y(p.alt);
+  const x = X(profileX(p)), y = Y(p.alt);
   ctx.fillStyle = '#f0d8ff';
   ctx.beginPath();
   ctx.arc(x, y, 4.5, 0, Math.PI * 2);
@@ -729,12 +736,14 @@ function nearest(list, mx, my, limit) {
 
 function tooltipText(body, p) {
   const name = body === 'ship' ? 'Корабль' : 'Бустер';
+  const along = profileX(p);
   return `${name}\n`
     + `время      ${fmtTime(p.t)}\n`
     + `высота     ${fmtDist(p.alt)}\n`
     + `скорость   ${p.v.toFixed(1)} м/с\n`
     + `вертик.    ${p.vz >= 0 ? '+' : ''}${p.vz.toFixed(1)} м/с\n`
     + `до посадки ${fmtDist(p.dr)}\n`
+    + `вдоль курса ${along >= 0 ? '+' : ''}${fmtDist(along)}\n`
     + `фаза       ${p.phase}`;
 }
 

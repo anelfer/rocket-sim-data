@@ -75,6 +75,23 @@ func TowerLinkVelocitySensor() ScalarSensorConfig {
 	}
 }
 
+// NewScalarSensorWithBias создаёт скалярный датчик с ненулевым начальным
+// смещением нуля (turn-on bias, разыгранным из biasSigma) поверх заданного
+// начального истинного значения — см. propulsion.NewSensorWithBias за
+// разницей между этим и DriftRate (bias instability).
+func NewScalarSensorWithBias(cfg ScalarSensorConfig, initial, biasSigma float64, rng *rand.Rand) *ScalarSensor {
+	return propulsion.NewSensorWithBias(cfg, initial, biasSigma, rng)
+}
+
+// NewVectorSensorWithBias — то же самое, три независимых канала.
+func NewVectorSensorWithBias(cfg ScalarSensorConfig, initial physics.Vec3, biasSigma float64, rng *rand.Rand) *VectorSensor {
+	return &VectorSensor{
+		X: NewScalarSensorWithBias(cfg, initial.X, biasSigma, rng),
+		Y: NewScalarSensorWithBias(cfg, initial.Y, biasSigma, rng),
+		Z: NewScalarSensorWithBias(cfg, initial.Z, biasSigma, rng),
+	}
+}
+
 // NewScalarSensorAt создаёт датчик, уже показывающий заданное значение —
 // нужен там, где истинная величина при старте симуляции не близка к нулю
 // (см. propulsion.NewSensorAt: без прайминга датчик первые секунды отражал
@@ -92,9 +109,18 @@ func NewScalarSensorAt(cfg ScalarSensorConfig, initial float64) *ScalarSensor {
 // обновления заметно быстрее, чем у датчика остатка топлива (Фаза 2):
 // наведение замкнуто непрерывно, а не по разовому порогу, и задержка здесь
 // впрямую расшатывает контур.
+// NoiseFloor пересмотрен под класс качественной aerospace/tactical GNSS+INS
+// (публичных характеристик именно бортового комплекса Starship нет, поэтому
+// ориентир — типовой класс прибора, не конкретное изделие): 15 м отражало
+// «спутниковую навигацию с инерциальной коррекцией» вообще, без разбивки на
+// горизонталь/вертикаль. 1.2 м — между заявленными 0.5-2 м по горизонтали и
+// 1-4 м по высоте (единое изотропное значение по осям ECI: разнести
+// горизонталь и вертикаль отдельно потребовало бы решать шум в местном
+// базисе на каждый такт, а не в осях ECI, как сейчас устроен VectorSensor, —
+// самостоятельная переработка, не часть этого прохода).
 func DefaultPositionSensor() ScalarSensorConfig {
 	return ScalarSensorConfig{
-		NoiseFloor:      15,
+		NoiseFloor:      1.2,
 		DriftRate:       1e-7,
 		FullScale:       physics.EarthRadius,
 		TimeConstant:    0.3,
@@ -107,10 +133,12 @@ func DefaultPositionSensor() ScalarSensorConfig {
 }
 
 // DefaultVelocitySensor возвращает характеристики навигационного канала
-// скорости. Обоснование то же, что у DefaultPositionSensor.
+// скорости. Обоснование то же, что у DefaultPositionSensor: NoiseFloor
+// пересмотрен с 1.0 до 0.05 м/с — внутри заявленного диапазона GNSS-скорости
+// (0.02-0.10 м/с) для того же класса прибора.
 func DefaultVelocitySensor() ScalarSensorConfig {
 	return ScalarSensorConfig{
-		NoiseFloor:      1.0,
+		NoiseFloor:      0.05,
 		DriftRate:       2e-7,
 		FullScale:       8000,
 		TimeConstant:    0.3,

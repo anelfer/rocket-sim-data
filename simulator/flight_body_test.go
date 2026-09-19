@@ -90,8 +90,19 @@ func TestSeparationPreservesVehicleHardwareAndState(t *testing.T) {
 			t.Fatal("ship engine replaced")
 		}
 	}
-	if b.state != before || b.attitude.Omega != rate || b.attitude.Orientation != orientation || b.attitude.GimbalPitch != 0.025 {
+	if b.state != before || b.attitude.Orientation != orientation || b.attitude.GimbalPitch != 0.025 {
 		t.Fatal("booster motion/actuator state reset")
+	}
+	// Omega is deliberately excluded from the exact-preservation check: unlike
+	// everything else in this test, it is meant to change here.
+	// hotStageFlipKick (see flight_body.go), called right after detach from
+	// performStageSeparation, gives the booster the same initial rotation
+	// toward the return direction that a real Super Heavy V3 gets from the
+	// Ship's hot-staging ignition. It must stay finite; whether it actually
+	// moved away from rate depends on this scenario's geometry and is not
+	// asserted here to avoid coupling this test to the kick's exact formula.
+	if !b.attitude.Omega.IsFinite() {
+		t.Fatal("booster angular rate is not finite after hot-stage flip kick")
 	}
 	if ship.state.Position != before.Position || ship.state.Velocity != before.Velocity || ship.attitude.Omega != rate || ship.attitude.Orientation != orientation {
 		t.Fatal("ship did not inherit constrained stack motion")

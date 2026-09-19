@@ -173,6 +173,28 @@ func NewSensorAt(cfg SensorConfig, initial float64) *Sensor {
 	return &Sensor{Config: cfg, filtered: initial, held: initial, valid: true}
 }
 
+// NewSensorWithBias создаёт датчик с ненулевым НАЧАЛЬНЫМ смещением нуля,
+// разыгранным из biasSigma при постройке — отдельно от DriftRate.
+//
+// Разница принципиальна и её легко перепутать. DriftRate — это bias
+// INSTABILITY: то, на сколько показание УЙДЁТ за время полёта, случайное
+// блуждание, которое начинается от нуля и растёт. biasSigma здесь — это
+// TURN-ON BIAS: то, с каким смещением прибор включился и которое борт ещё
+// не откалибровал (для гироскопа — «мгновенный», а не почасовой bias
+// stability). У реальной IMU оба источника присутствуют одновременно и
+// имеют разный физический смысл: калибровка на старте убирает часть
+// turn-on bias, но не убирает bias instability, накапливающийся дальше в
+// полёте. initial — истинное значение при постройке, тем же приёмом, что
+// NewSensorAt, чтобы датчик не показывал паразитный переходный процесс
+// первые секунды.
+func NewSensorWithBias(cfg SensorConfig, initial, biasSigma float64, rng *rand.Rand) *Sensor {
+	s := NewSensorAt(cfg, initial)
+	if biasSigma > 0 {
+		s.drift = rng.NormFloat64() * biasSigma
+	}
+	return s
+}
+
 // Update принимает истинное значение и возвращает показание датчика.
 //
 // Второй результат сообщает, есть ли достоверное показание: во время

@@ -250,6 +250,21 @@ type VehicleAttitude struct {
 	// только на ветку вычисления ошибки.
 	SensedOrientation physics.Quaternion
 
+	// SensedOmega — показание датчика угловой скорости (гироскоп rate-канал,
+	// отдельный от ориентационного канала выше), которым в ПД-законе
+	// (kd·ω демпфирование, здесь и в surface-аллокаторе) подменяется
+	// истинная Omega. Тот же приём и то же обоснование, что у
+	// SensedOrientation: заполняется снаружи один раз за такт, ДО Update, и
+	// НЕ участвует в самом интегрировании (a.Omega += alpha·dt в integrate()
+	// остаётся на истинной угловой скорости — датчик влияет только на то,
+	// что ЗАКОН УПРАВЛЕНИЯ думает о текущей скорости, не на саму физику).
+	//
+	// В отличие от SensedOrientation, нулевой Vec3 — законное истинное
+	// значение (корпус не вращается), поэтому сентинелом «датчика нет»
+	// служит отдельный флаг HasSensedOmega, а не нулевое значение поля.
+	SensedOmega    physics.Vec3
+	HasSensedOmega bool
+
 	// filteredResidual — сглаженный недобор момента (want − доставлено
 	// плавниками), по которому решается, включать ли двигатели ориентации
 	// (см. интегратор, случай cfg.RCSMoment > 0).
@@ -369,6 +384,20 @@ type AttitudeInput struct {
 	// и балансируют ими же, это другой аппарат в другом режиме, и
 	// замерами он здесь не подкреплён.
 	AeroStable bool
+
+	// AggressiveSlew включает закон большого разворота (см.
+	// aggressiveSlewAccel) вместо линейного ПД на каналах тангажа/рысканья,
+	// когда ошибка ориентации превышает aggressiveSlewErrorThreshold.
+	//
+	// Ставит вызывающая сторона, и пока только бустер — только на флипе и
+	// разворотном импульсе возврата (BoosterBoostback): именно там ошибка
+	// ориентации регулярно уходит за сотню градусов, а линейный ПД, верно
+	// настроенный на удержание у нуля, на такой ошибке занижен по
+	// построению (измерено: разворот выходит на плато ~13°/с при
+	// используемых 1-2° из 15° располагаемого качания камер). Остальной
+	// полёт (выведение, посадочный импульс, корабль) ошибку такого размера
+	// не создаёт и не должен: там закон не включается.
+	AggressiveSlew bool
 
 	// Controllable сообщает, что рулевой тракт работоспособен.
 	//
@@ -506,13 +535,53 @@ func (a *VehicleAttitude) integrate(dt float64, in AttitudeInput) {
 	rollKp := cfg.RollBandwidth * cfg.RollBandwidth
 	rollKd := 2 * cfg.Damping * cfg.RollBandwidth
 
-	pdPitch := kp*errPitch - kd*a.Omega.Y
-	pdYaw := kp*errYaw - kd*a.Omega.Z
-	pdRoll := rollKp*errRoll - rollKd*a.Omega.X
+	dampOmega := a.controlOmega()
+	pdPitch := kp*errPitch - kd*dampOmega.Y
+	pdYaw := kp*errYaw - kd*dampOmega.Z
+	pdRoll := rollKp*errRoll - rollKd*dampOmega.X
 
 	accPitch := clampAbs(pdPitch, cfg.MaxAngularAccel)
 	accYaw := clampAbs(pdYaw, cfg.MaxAngularAccel)
 	accRoll := clampAbs(pdRoll, cfg.MaxAngularAccel)
+
+	// Большой разворот (см. AggressiveSlew, aggressiveSlewAccel): при
+	// ошибке за порогом линейный ПД выше заменяется законом по угловой
+	// скорости на каналах тангажа/рысканья. Крен здесь не участвует — на
+	// этих манёврах его ошибка малой не становится.
+	//
+	// Порог — по СУММАРНОЙ ошибке (тангаж+рысканье), не по каждому каналу
+	// отдельно: leashReference (см. booster.go) не даёт мгновенной ошибке
+	// (ошибка тела относительно ОПОРЫ, а не относительно конечной цели
+	// разворота) превысить referenceTrackingLimit=25° ни по одной оси. Порог
+	// в 30°, стоявший здесь раньше, был НЕДОСТИЖИМ по построению — новая
+	// ветка ни разу не включалась, хотя сам разворот шёл на прежних 128°
+	// рассогласования с конечной целью. Порог ниже поводка, а не выше его.
+	if in.AggressiveSlew {
+		if total := math.Hypot(errPitch, errYaw); total >= aggressiveSlewErrorThreshold {
+			// alphaAvail — МЕНЬШЕЕ из структурного потолка и того, что
+			// РЕАЛЬНО может дать текущая тяга через качание камер.
+			//
+			// MaxAngularAccel один и тот же на всё горение, а тяга — нет:
+			// к хвосту boostback остаётся 5 или меньше камер вместо 33, и
+			// того же углового ускорения через то же плечо взять уже
+			// неоткуда — гимбал упирается в MaxGimbal, не может выдать
+			// заказанное, и получает шпагу вместо повода. Измерено на
+			// прогоне: без этой поправки контур входил в устойчивые
+			// автоколебания на пятикамерном хвосте горения — гимбал бился
+			// от -15° до +15° с периодом около 8-10 с, а тангаж уходил
+			// от 55° до 178° и обратно, вместо ровного удержания
+			// 0.0-0.2°, как до включения закона большого разворота.
+			alphaAvail := cfg.MaxAngularAccel
+			if a.Inertia.Iyy > 0 && in.GimbalArm > 0 {
+				if physical := aggressiveSlewAuthorityMargin * in.Thrust * in.GimbalArm *
+					math.Sin(cfg.MaxGimbal) / a.Inertia.Iyy; physical < alphaAvail {
+					alphaAvail = physical
+				}
+			}
+			accPitch, accYaw = aggressiveSlewPitchYaw(errPitch, errYaw,
+				dampOmega.Y, dampOmega.Z, alphaAvail)
+		}
+	}
 
 	// Потребный момент и потребное отклонение камер. Аэродинамический момент
 	// компенсируется явно: автопилот знает, что поток уводит корпус, и
@@ -943,9 +1012,9 @@ func (a *VehicleAttitude) integrate(dt float64, in AttitudeInput) {
 		// не общее с filteredResidual: у двух законов разные величины, и
 		// подмешивать одну в другую при переключении нельзя.
 		rateCmd := physics.Vec3{
-			X: command(a.AttitudeError.X, a.Omega.X, a.SurfaceTorque.X, limitRoll, a.Inertia.Ixx),
-			Y: command(a.AttitudeError.Y, a.Omega.Y, a.SurfaceTorque.Y, cfg.RCSMoment, a.Inertia.Iyy),
-			Z: command(a.AttitudeError.Z, a.Omega.Z, a.SurfaceTorque.Z, cfg.RCSMoment, a.Inertia.Izz),
+			X: command(a.AttitudeError.X, dampOmega.X, a.SurfaceTorque.X, limitRoll, a.Inertia.Ixx),
+			Y: command(a.AttitudeError.Y, dampOmega.Y, a.SurfaceTorque.Y, cfg.RCSMoment, a.Inertia.Iyy),
+			Z: command(a.AttitudeError.Z, dampOmega.Z, a.SurfaceTorque.Z, cfg.RCSMoment, a.Inertia.Izz),
 		}
 		if a.SensedOrientation.Norm() > 1e-9 && dt > 0 {
 			const rateFilterTime = 1.5
@@ -1017,6 +1086,33 @@ func (a *VehicleAttitude) PointingError(target physics.Attitude,
 //
 // Вектор этого поворота, взятый в связанных осях, и есть рассогласование
 // по крену, тангажу и рысканию. Особых точек у такого представления нет.
+// controlOmega — угловая скорость, какой её ВИДИТ закон управления: показание
+// гироскопа rate-канала (SensedOmega), если оно предоставлено (HasSensedOmega),
+// иначе истинная Omega — тот же переход, что sensing.DefaultAttitudeSensor
+// делает для ориентации, только для скорости. Используется ТОЛЬКО в ПД-законе
+// и surface-аллокаторе (демпфирование и rate-команда); само интегрирование
+// (a.Omega += alpha·dt) обязано остаться на истинной скорости — иначе
+// накопленный шум датчика вошёл бы в саму динамику, а не только в то, что
+// закон о ней думает.
+// controlOrientation — ориентация, какой её ВИДИТ борт: показание датчика
+// (SensedOrientation), если оно предоставлено, иначе истинная Orientation.
+// Нулевой кватернион служит сентинелом «датчика нет» (см. SensedOrientation) —
+// в отличие от Omega, тождественный нулевой кватернион физически невозможен
+// для валидного показания, отдельный булev-флаг не нужен.
+func (a *VehicleAttitude) controlOrientation() physics.Quaternion {
+	if a.SensedOrientation.Norm() > 1e-9 {
+		return a.SensedOrientation
+	}
+	return a.Orientation
+}
+
+func (a *VehicleAttitude) controlOmega() physics.Vec3 {
+	if a.HasSensedOmega {
+		return a.SensedOmega
+	}
+	return a.Omega
+}
+
 func (a *VehicleAttitude) attitudeError(target physics.Attitude,
 	orientation physics.Quaternion, frame physics.LocalFrame) (pitch, yaw, roll float64) {
 
@@ -1066,27 +1162,25 @@ func (a *VehicleAttitude) attitudeError(target physics.Attitude,
 	return axis.Y, axis.Z, axis.X
 }
 
-// ThrustDirection возвращает направление тяги в инерциальных осях.
+// localThrustDirection returns the thrust direction in BODY-FIXED axes —
+// the gimbal-driven (or per-engine-TVC EngineForce-driven) vector shared by
+// ThrustDirection and SensedThrustDirection, factored out so the two differ
+// ONLY in which orientation rotates this local vector into inertial axes.
 //
 // Отклонённая камера уводит вектор тяги от продольной оси, поэтому продольная
 // составляющая уменьшается на косинус отклонения. Эти потери на управление
 // невелики, но они настоящие: при пяти градусах теряется четыре десятых
 // процента тяги.
-func (a *VehicleAttitude) ThrustDirection() physics.Vec3 {
-	body := a.Orientation.Body()
-
+func (a *VehicleAttitude) localThrustDirection() physics.Vec3 {
 	if a.UsingEngineTVC {
 		// Per-engine TVC (Stage 4.5): направление суммарной тяги — это
 		// EngineForce (реальная сумма индивидуальных F_i, связанные оси),
 		// а не отдельно назначенный агрегатный угол — GimbalPitch/GimbalYaw
 		// в этом режиме не участвуют в физике вовсе (см. integrate, case 5).
 		if n := a.EngineForce.Norm(); n > 1e-9 {
-			local := a.EngineForce.Scale(1 / n)
-			return body.Forward.Scale(local.X).
-				Add(body.Right.Scale(local.Y)).
-				Add(body.Down.Scale(local.Z))
+			return a.EngineForce.Scale(1 / n)
 		}
-		return body.Forward
+		return physics.Vec3{X: 1}
 	}
 
 	cp, sp := math.Cos(a.GimbalPitch), math.Sin(a.GimbalPitch)
@@ -1097,14 +1191,43 @@ func (a *VehicleAttitude) ThrustDirection() physics.Vec3 {
 	// толкает хвост вниз, а нос вверх. Разворот вправо, наоборот, требует
 	// отклонения тяги влево. Прежде продольная сила уводилась в другую
 	// сторону, чем создающая момент, и боковая перегрузка получалась обратной.
-	dir := body.Forward.Scale(cp * cy).
-		Add(body.Down.Scale(sp)).
-		Sub(body.Right.Scale(sy))
-
+	dir := physics.Vec3{X: cp * cy, Y: -sy, Z: sp}
 	if n := dir.Norm(); n > 1e-9 {
 		return dir.Scale(1 / n)
 	}
-	return body.Forward
+	return physics.Vec3{X: 1}
+}
+
+// thrustDirectionFrom rotates localThrustDirection() into inertial axes
+// using the given orientation — ThrustDirection uses the true one,
+// SensedThrustDirection the board's own estimate.
+func (a *VehicleAttitude) thrustDirectionFrom(orientation physics.Quaternion) physics.Vec3 {
+	body := orientation.Body()
+	local := a.localThrustDirection()
+	return body.Forward.Scale(local.X).
+		Add(body.Right.Scale(local.Y)).
+		Add(body.Down.Scale(local.Z))
+}
+
+// ThrustDirection возвращает истинное направление тяги в инерциальных осях —
+// то, что физика (интегрирование, аэродинамика) обязана видеть, а не то, что
+// думает борт. Для показания, которым распоряжается наведение, см.
+// SensedThrustDirection.
+func (a *VehicleAttitude) ThrustDirection() physics.Vec3 {
+	return a.thrustDirectionFrom(a.Orientation)
+}
+
+// SensedThrustDirection возвращает направление тяги, каким его ВИДИТ борт:
+// точный (собственная команда автопилота, резольвер привода не моделируется
+// отдельным шумом — см. обсуждение gimbal в конфигурации датчиков) локальный
+// вектор качания камер, повёрнутый ориентацией, известной лишь с точностью
+// гироскопа (controlOrientation), а не истинной. Раньше эта оценка (см.
+// booster_sensing.go, sensedThrustDirection) сознательно ИГНОРИРОВАЛА
+// gimbal — это было верно, пока привод не считался измеренным вообще;
+// теперь, когда решение зафиксировано («gimbal остаётся точным»), включать
+// его сюда не менее честно, чем не включать, и точнее.
+func (a *VehicleAttitude) SensedThrustDirection() physics.Vec3 {
+	return a.thrustDirectionFrom(a.controlOrientation())
 }
 
 // GimbalLossFactor возвращает долю тяги, остающуюся вдоль продольной оси.
@@ -1165,6 +1288,105 @@ const (
 // clampAbs ограничивает величину по модулю.
 func clampAbs(v, limit float64) float64 {
 	return math.Max(-limit, math.Min(limit, v))
+}
+
+// Пределы закона большого разворота (см. AggressiveSlew) — того же приёма,
+// что rateCommand/command выше (RCS-закон по скорости), но для органа с
+// ИЗБЫТКОМ власти, а не с недостатком: качание камер главных двигателей на
+// флипе и разворотном импульсе способно на угловое ускорение на порядок
+// больше того, что просит линейный ПД, настроенный на удержание ошибки у
+// нуля, а не на быстрый разворот со ста с лишним градусов.
+//
+// aggressiveSlewErrorThreshold — суммарная (тангаж+рысканье) ошибка
+// ориентации, рад (15°), с которой включается закон. Меньше — обычный ПД:
+// он верен для чистовой наводки на подходе к цели.
+//
+// Порог ЗАВЕДОМО ниже referenceTrackingLimit=25° (см. booster.go,
+// leashReference): errPitch/errYaw здесь — это ошибка тела относительно
+// ОПОРЫ (реперного направления), а поводок physически не даёт ей вырасти
+// больше 25° ни при каком реальном рассогласовании с конечной целью
+// разворота. Порог в 30°, стоявший здесь раньше, был НЕДОСТИЖИМ и ветка
+// молчала всю дорогу — измерено на прогоне: разворот шёл ровно как до
+// правки, 9.8 с до косинуса 0.87. 15° — это уже НИЖЕ поводка, то есть
+// закон включается именно тогда, когда корпус отстаёт от опоры настолько,
+// насколько тот вообще может уехать, а не только в теоретическом пределе.
+//
+// aggressiveSlewBrakeMargin — запас на торможение, тот же приём, что и у
+// rateCommand: тормозить приходится тем же ускорением, на котором был
+// разгон, и запас оставляет часть его на непредвиденное (остаточный
+// аэродинамический момент, неточность оценки инерции).
+//
+// aggressiveSlewRateTime — постоянная времени отработки заказанной
+// скорости, с. На порядок меньше rcsRateTime (5 с): это качание камер
+// главных двигателей, а не медленный газоотвод, и отзывается оно за доли
+// секунды.
+//
+// aggressiveSlewMaxRate — потолок заказываемой скорости, рад/с (24°/с), НЕ
+// boosterMaxReferenceRate (40°/с): тот ограничивает опору, а не сам корпус,
+// и там же есть отдельный, намеренно НЕ связанный с ним абсолютный предел
+// |ω| корпуса на развороте, 30°/с (см. TestBoostbackStaysWithinTurnAuthority,
+// peakLimit). Взят с запасом от него, а не впритык: тангаж и рысканье —
+// общий вектор угловой скорости, и цена ошибки — превышение ИМЕННО НОРМЫ
+// вектора, а не любой отдельной проекции (см. aggressiveSlewPitchYaw).
+//
+// aggressiveSlewAuthorityMargin — доля РЕАЛЬНО располагаемого (текущей
+// тягой) углового ускорения, которую закону разрешено просить (см. её
+// применение в integrate). Та же роль, что у referenceAuthorityMargin в
+// booster.go, и то же обоснование: остаток — запас на аэродинамику и
+// собственное запаздывание привода, а не потолок с нуля.
+const (
+	aggressiveSlewErrorThreshold  = 15 * physics.DegToRad
+	aggressiveSlewBrakeMargin     = 0.7
+	aggressiveSlewRateTime        = 0.5
+	aggressiveSlewMaxRate         = 24 * physics.DegToRad
+	aggressiveSlewAuthorityMargin = 0.8
+)
+
+// aggressiveSlewPitchYaw — потребные угловые ускорения тангажа и рысканья
+// законом «заказывается угловая скорость» вместо потребного момента,
+// ОБЩИМ вектором на оба канала.
+//
+// На большом развороте линейный ПД (accPitch/accYaw в integrate) не
+// упирается в потолок MaxAngularAccel — он занижен по СОБСТВЕННОЙ форме: с
+// полосой, подобранной для удержания ошибки у нуля, он и на четверти
+// оборота рассогласования просит от привода лишь малую долю располагаемого.
+// Измерено (флип после отделения V3, зерно 1): угол качания камер держится
+// около 1-2° из располагаемых 15°, угловая скорость выходит на плато
+// ~13°/с и дальше не растёт, хотя момент на 15° отклонения на порядок
+// больше используемого.
+//
+// Заказываемая скорость по каждой оси считается НЕЗАВИСИМО (у каждой своя
+// ошибка), а потолок aggressiveSlewMaxRate накладывается на ВЕКТОР
+// (rateCmdPitch, rateCmdYaw) целиком, с сохранением направления: два канала,
+// каждый по отдельности уложившийся в свой потолок, всё равно способны дать
+// в сумме вектор длиннее любого из них — та же ошибка, что уже стоила
+// одного бага в этом файле раньше (двойное применение предела по
+// перекрёстному каналу в дроссельной раскладке, см. boostbackThrottleBreakdown).
+//
+// alphaAvail — MaxAngularAccel, тот же структурный потолок, что и у
+// обычного ПД: закон не поднимает его, а лишь по-другому решает, когда его
+// просить целиком.
+//
+// Порог ошибки, за которым эта функция вообще вызывается, проверяет
+// вызывающая сторона (по СУММАРНОЙ ошибке, см. integrate) — здесь его нет
+// намеренно: при err→0 формула сама даёт rateCmd→0 и мягко передаёт
+// управление гашению скорости, разрыва на границе включения не возникает.
+func aggressiveSlewPitchYaw(errPitch, errYaw, omegaPitch, omegaYaw, alphaAvail float64) (accPitch, accYaw float64) {
+	if alphaAvail <= 0 {
+		return 0, 0
+	}
+	rateCmd := func(err float64) float64 {
+		return math.Copysign(math.Sqrt(2*aggressiveSlewBrakeMargin*alphaAvail*math.Abs(err)), err)
+	}
+	rp, ry := rateCmd(errPitch), rateCmd(errYaw)
+	if n := math.Hypot(rp, ry); n > aggressiveSlewMaxRate {
+		scale := aggressiveSlewMaxRate / n
+		rp *= scale
+		ry *= scale
+	}
+	accPitch = clampAbs((rp-omegaPitch)/aggressiveSlewRateTime, alphaAvail)
+	accYaw = clampAbs((ry-omegaYaw)/aggressiveSlewRateTime, alphaAvail)
+	return accPitch, accYaw
 }
 
 // approachClamped подводит текущее значение к цели с ограничением скорости
@@ -1305,8 +1527,12 @@ func (s *Simulation) updateAttitude(dt float64, target physics.Attitude,
 	// Показание датчика ориентации — то, чем реально распоряжается
 	// автопилот при вычислении ошибки (attitudeError). Истинная Orientation
 	// продолжает интегрироваться по угловой скорости ниже, эта подмена её
-	// не затрагивает.
+	// не затрагивает. Показание rate-гироскопа — тем же приёмом, для
+	// демпфирования ПД-закона (controlOmega); истинная Omega так же
+	// продолжает интегрироваться независимо от этой подмены.
 	s.attitude.SensedOrientation = s.lastValidSensedOrientation
+	s.attitude.SensedOmega = s.lastValidSensedOmega
+	s.attitude.HasSensedOmega = true
 
 	s.attitude.Update(dt, AttitudeInput{
 		Overrides:          ov,

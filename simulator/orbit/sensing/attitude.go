@@ -42,6 +42,73 @@ func DefaultAttitudeSensor() ScalarSensorConfig {
 	}
 }
 
+// DefaultRateGyroSensor возвращает характеристики канала угловой скорости
+// (rate-выход того же гироскопа, что и DefaultAttitudeSensor, — отдельный
+// физический канал прибора, не производная от показания ориентации).
+//
+// Величина — Vec3 без нелинейной композиции кватерниона, поэтому обычный
+// VectorSensor (три независимых скалярных канала) подходит без обёртки в
+// духе AttitudeSensor. NoiseFloor задан с запасом от углового случайного
+// шума DefaultAttitudeSensor (тот про интегрированный угол за отсчёт, этот —
+// про саму скорость): порядок величины тот же прибор, тот же паспорт, но
+// шум мгновенного отсчёта скорости даже у хорошего гироскопа не нулевой.
+// FullScale взят с запасом над структурным пределом раскрутки корпуса
+// (boosterMaxSpinRate = 3.5 рад/с, см. simulator/booster.go) — показание не
+// должно клиппироваться на тех угловых скоростях, при которых корпус ещё
+// цел.
+// GyroTurnOnBiasSigma — стандартное отклонение НАЧАЛЬНОГО смещения нуля
+// гироскопа при включении (turn-on bias), рад/с — НЕ то же самое, что
+// DefaultRateGyroSensor.DriftRate (bias instability, растущая дальше по
+// полёту). Ориентир — паспортная bias stability около 1°/час для
+// добротной, но не космического класса IMU (переведено в рад/с как ПРОКСИ
+// для мгновенного turn-on bias за неимением отдельной паспортной величины;
+// оба масштабируются похоже для реальных приборов, но это не одна и та же
+// характеристика — см. NewSensorWithBias). Для более грубого/дешёвого
+// класса (tactical MEMS, 1-10°/час bias stability) turn-on bias у реальных
+// приборов обычно заметно больше — если понадобится смоделировать именно
+// такой класс, эту константу стоит поднять отдельно, не поднимая DriftRate.
+const GyroTurnOnBiasSigma = 4.85e-6 // рад/с ≈ 1°/час
+
+func DefaultRateGyroSensor() ScalarSensorConfig {
+	return ScalarSensorConfig{
+		NoiseFloor:      8.7e-5, // рад/с ≈ 0.005°/с — одиночный отсчёт, начало диапазона 0.002-0.02°/с для tactical/aerospace класса
+		DriftRate:       1e-6,
+		FullScale:       6.0,
+		TimeConstant:    0.02,
+		UpdateInterval:  0.01,
+		OutlierRate:     0.0003,
+		OutlierScale:    6,
+		DropoutRate:     0.0002,
+		DropoutDuration: 0.2,
+	}
+}
+
+// AccelerometerBiasSigma — начальное смещение нуля акселерометра (turn-on
+// bias), м/с² — ориентир 0.0002 g (см. DefaultAccelerometerSensor).
+const AccelerometerBiasSigma = 0.002
+
+// DefaultAccelerometerSensor возвращает характеристики канала кажущегося
+// ускорения (specific force — то, что реально мерит акселерометр: тяга и
+// аэродинамика, БЕЗ гравитации, та восстанавливается наведением отдельно
+// через модель поля). Питает счисление координат (см. booster_sensing.go,
+// updateNavigation) между обновлениями GNSS-подобного канала позиции —
+// именно поэтому шум здесь заметен не сразу: за секунду счисления даже
+// небольшое смещение нуля даёт заметный уход скорости, накопленный по
+// квадрату времени в позиции.
+func DefaultAccelerometerSensor() ScalarSensorConfig {
+	return ScalarSensorConfig{
+		NoiseFloor:      0.0005, // м/с² RMS, одиночный отсчёт
+		DriftRate:       1e-6,
+		FullScale:       200, // м/с², с запасом над пиковой продольной перегрузкой посадочного импульса
+		TimeConstant:    0.02,
+		UpdateInterval:  0.01,
+		OutlierRate:     0.0003,
+		OutlierScale:    6,
+		DropoutRate:     0.0002,
+		DropoutDuration: 0.2,
+	}
+}
+
 // AttitudeMeasurement — показание датчика ориентации.
 type AttitudeMeasurement struct {
 	Orientation physics.Quaternion

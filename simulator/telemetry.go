@@ -353,7 +353,10 @@ func (s *Simulation) buildTelemetryLocked() Telemetry {
 	} else if s.stage == 1 {
 		t.SpentStage = s.attachedStageTelemetry(altitude, atm, vRel, mach, acc, geo)
 	}
-	t.Booster = boosterTelemetry(s.detachedBooster(), s.elapsed)
+	// Booster and ship are persistent bodies from T+0. While mechanically
+	// attached their positions coincide, but each keeps and publishes its own
+	// tanks, engines, sensors and phase; separation only removes the constraint.
+	t.Booster = boosterTelemetry(s.booster, s.elapsed)
 
 	t.Propulsion = s.buildPropulsionTelemetry()
 
@@ -592,8 +595,12 @@ func (t Telemetry) Publish() {
 	}
 
 	if b := t.Booster; b != nil {
-		phase := 0.0
+		phase := -1.0
 		switch b.Phase {
+		case BoosterAttached.String():
+			phase = -1
+		case BoosterBoostback.String():
+			phase = 0
 		case BoosterCoast.String():
 			phase = 1
 		case BoosterLandingBurn.String():
@@ -607,29 +614,31 @@ func (t Telemetry) Publish() {
 		}
 
 		sample := metrics.BoosterSample{
-			Phase:            phase,
-			Altitude:         b.Altitude,
-			Latitude:         b.Latitude,
-			Longitude:        b.Longitude,
-			VerticalVelocity: b.VerticalVelocity,
-			TotalVelocity:    b.TotalVelocity,
-			Pitch:            b.Pitch,
-			Yaw:              b.Yaw.Value(),
-			Roll:             b.Roll.Value(),
-			AxisTilt:         b.AxisTilt.Value(),
-			AttitudeError:    b.AttitudeErrorAngle.Value(),
-			RollIntegrated:   b.RollIntegrated.Value(),
-			BodyRollRate:     b.BodyRollRate,
-			BodyPitchRate:    b.BodyPitchRate,
-			BodyYawRate:      b.BodyYawRate,
-			FuelMass:         b.FuelMass,
-			Throttle:         b.Throttle,
-			EnginesRunning:   float64(b.EnginesRunning),
-			VentGasMass:      b.VentGasMass,
-			Splashdown:       b.Splashdown,
-			Destroyed:        b.Destroyed,
-			SplashSpeed:      b.SplashSpeed,
-			Tilt:             b.Tilt,
+			Phase:                phase,
+			Altitude:             b.Altitude,
+			Latitude:             b.Latitude,
+			Longitude:            b.Longitude,
+			VerticalVelocity:     b.VerticalVelocity,
+			HorizontalVelocity:   b.HorizontalVelocity,
+			TowerClosingVelocity: b.TowerClosingVelocity,
+			TotalVelocity:        b.TotalVelocity,
+			Pitch:                b.Pitch,
+			Yaw:                  b.Yaw.Value(),
+			Roll:                 b.Roll.Value(),
+			AxisTilt:             b.AxisTilt.Value(),
+			AttitudeError:        b.AttitudeErrorAngle.Value(),
+			RollIntegrated:       b.RollIntegrated.Value(),
+			BodyRollRate:         b.BodyRollRate,
+			BodyPitchRate:        b.BodyPitchRate,
+			BodyYawRate:          b.BodyYawRate,
+			FuelMass:             b.FuelMass,
+			Throttle:             b.Throttle,
+			EnginesRunning:       float64(b.EnginesRunning),
+			VentGasMass:          b.VentGasMass,
+			Splashdown:           b.Splashdown,
+			Destroyed:            b.Destroyed,
+			SplashSpeed:          b.SplashSpeed,
+			Tilt:                 b.Tilt,
 
 			GfoldStatus:        gfoldStatusCode(b.GfoldStatus),
 			GfoldSolves:        float64(b.GfoldSolves),

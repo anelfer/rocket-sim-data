@@ -1684,6 +1684,9 @@ function renderBoosterPanel(b) {
   textRow('Фаза', b.phase);
   row('Высота', b.altitude / 1000, 1, 'км');
   row('Скорость', b.totalVelocity, 0, 'м/с');
+  row('Гориз. скорость', b.horizontalVelocity, 0, 'м/с');
+  row('Сближение с башней', b.towerClosingVelocity, 0, 'м/с',
+    b.towerClosingVelocity < 0 ? 'warning' : 'normal');
   row('Верт. скорость', b.verticalVelocity, 0, 'м/с',
     b.verticalVelocity < -5 ? 'warning' : 'normal');
   row('Тяга', (b.throttle || 0) * 100, 0, '%');

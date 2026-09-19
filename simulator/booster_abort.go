@@ -267,7 +267,7 @@ func (b *Booster) landingAbortReason(nav orbit.NavState) landingAbortReason {
 	if p.Dry {
 		return landingAbortFuel
 	}
-	if p.Ran && p.FuelUsed*landingAbortFuelMargin > b.propulsion.PropellantMass() {
+	if p.Ran && p.FuelUsed*landingAbortFuelMargin > b.sensedFuelMass {
 		return landingAbortFuel
 	}
 	return landingAbortNone

@@ -151,6 +151,11 @@ func (s *Simulation) mecoReserveThreshold() float64 {
 // ступени приходится делать на осадке двигателями малой тяги.
 const hotStageThrottle = 0.4
 
+// hotStageShipThrottle — газ трёх атмосферных камер корабля во время
+// горячего разделения. Они запускаются до раскрытия механического стыка;
+// динамика турбонасосов сама задаёт реальный набор тяги за эти три секунды.
+const hotStageShipThrottle = 1.0
+
 // hotStageEngines — сколько камер бустера остаётся работать при разделении.
 //
 // Пять: три центральные (они же качаются в подвесе, значит связка остаётся
@@ -171,6 +176,7 @@ func (s *Simulation) performMECO() {
 	// полёта и отсутствие осадки: у сверхтяжёлого носителя это десятки
 	// метров в секунду характеристической скорости.
 	s.setRunningEngines(hotStageEngines)
+	s.startHotStageShipEngines()
 	s.stagingThrottle = hotStageThrottle
 
 	s.phase = orbit.PhaseCoast1
@@ -243,6 +249,7 @@ func (s *Simulation) performStageSeparation() {
 	s.syncAttachedShip()
 	if cfg.BoosterReturn {
 		s.booster.detach(s.elapsed)
+		s.booster.hotStageFlipKick(s.elapsed)
 		s.calibrateBoosterBoard()
 	} else {
 		s.spentStage = env.NewSpentStage(
@@ -316,11 +323,14 @@ const pegSecoReadyTgo = 5.0
 // remainingDeltaV возвращает запас характеристической скорости по формуле
 // Циолковского для текущей ступени.
 func (s *Simulation) remainingDeltaV() float64 {
-	if s.state.FuelMass <= 0 || s.dryMass <= 0 {
+	// Бортовая оценка остатка (sensedFuelMass), не истинная масса в баках —
+	// то же топливное учёта наведения, что и у бустера (см.
+	// booster_sensing.go).
+	if s.sensedFuelMass <= 0 || s.dryMass <= 0 {
 		return 0
 	}
 	isp := s.currentStage().VacuumISP
-	return isp * physics.G0 * math.Log((s.dryMass+s.state.FuelMass)/s.dryMass)
+	return isp * physics.G0 * math.Log((s.dryMass+s.sensedFuelMass)/s.dryMass)
 }
 
 // circularizationDeltaV возвращает приращение скорости, необходимое для
@@ -475,7 +485,7 @@ func (s *Simulation) estimateBurnDuration(deltaV float64) float64 {
 	if thrust <= 0 {
 		return 0
 	}
-	mass := s.dryMass + s.state.FuelMass
+	mass := s.dryMass + s.sensedFuelMass
 	isp := stage.VacuumISP
 
 	// m_f = m_0 · exp(−Δv / (Isp·g₀)); длительность = израсходованная масса / расход.

@@ -125,10 +125,14 @@ type SceneFrame struct {
 // положение, решётчатые рули. Тот же принцип, что и у основного SceneFrame —
 // не тащить сюда двигательную установку целиком ради плавности картинки.
 type BoosterSceneFrame struct {
-	Phase     string  `json:"phase"`
-	Altitude  float64 `json:"altitude"`
-	Latitude  float64 `json:"lat"`
-	Longitude float64 `json:"lon"`
+	Phase                string  `json:"phase"`
+	Altitude             float64 `json:"altitude"`
+	Latitude             float64 `json:"lat"`
+	Longitude            float64 `json:"lon"`
+	HorizontalVelocity   float64 `json:"horizontalVelocity"`
+	TowerClosingVelocity float64 `json:"towerClosingVelocity"`
+	TotalVelocity        float64 `json:"totalVelocity"`
+	VerticalVelocity     float64 `json:"verticalVelocity"`
 
 	Scene    SceneTelemetry  `json:"scene"`
 	GridFins []FlapTelemetry `json:"gridFins,omitempty"`
@@ -179,14 +183,18 @@ func boosterSceneFrame(b *BoosterTelemetry) *BoosterSceneFrame {
 		return nil
 	}
 	return &BoosterSceneFrame{
-		Phase:     b.Phase,
-		Altitude:  b.Altitude,
-		Latitude:  b.Latitude,
-		Longitude: b.Longitude,
-		Scene:     b.Scene,
-		GridFins:  b.GridFins,
-		Catch:     b.Catch,
-		Destroyed: b.Destroyed,
+		Phase:                b.Phase,
+		Altitude:             b.Altitude,
+		Latitude:             b.Latitude,
+		Longitude:            b.Longitude,
+		HorizontalVelocity:   b.HorizontalVelocity,
+		TowerClosingVelocity: b.TowerClosingVelocity,
+		TotalVelocity:        b.TotalVelocity,
+		VerticalVelocity:     b.VerticalVelocity,
+		Scene:                b.Scene,
+		GridFins:             b.GridFins,
+		Catch:                b.Catch,
+		Destroyed:            b.Destroyed,
 	}
 }
 
