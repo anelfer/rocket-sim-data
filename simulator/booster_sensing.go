@@ -70,6 +70,11 @@ func (b *Booster) initSensors(seed int64, position, velocity physics.Vec3,
 	b.sensedVelocity = velocity
 	b.navPosition = position
 	b.navVelocity = velocity
+	b.navAccelBias = physics.Vec3{}
+	b.navObsPosition = position
+	b.navObsVelocity = velocity
+	b.lastGNSSPosSample = position
+	b.lastGNSSVelSample = velocity
 
 	// Каналу ориентации прайминг не нужен: его вход — вектор ошибки
 	// относительно самой себя, то есть тождественный ноль (см.
@@ -117,13 +122,27 @@ func (b *Booster) updateSensors(dt float64) {
 		b.updateTowerLink()
 	}
 
+	b.gnssPosFresh = false
+	b.gnssVelFresh = false
+	b.towerObsFresh = false
+	b.gnssPosDt += dt
+	b.gnssVelDt += dt
+
 	if v, valid := b.fuelSensor.UpdateWith(b.propulsion.PropellantMass(), dt, b.sensorRng, none); valid {
 		b.sensedFuelMass = v
 	}
 	if m := b.positionSensor.UpdateWith(b.state.Position, dt, b.sensorRng, none); m.Valid {
+		if m.Value != b.lastGNSSPosSample {
+			b.lastGNSSPosSample = m.Value
+			b.gnssPosFresh = true
+		}
 		b.sensedPosition = m.Value
 	}
 	if m := b.velocitySensor.UpdateWith(b.state.Velocity, dt, b.sensorRng, none); m.Valid {
+		if m.Value != b.lastGNSSVelSample {
+			b.lastGNSSVelSample = m.Value
+			b.gnssVelFresh = true
+		}
 		b.sensedVelocity = m.Value
 	}
 	if b.towerLink {
@@ -237,69 +256,114 @@ func (b *Booster) sensedAttitudeIn(frame physics.LocalFrame) physics.Attitude {
 // движения счислению. Половина рад/с — с запасом ниже и одновременно
 // заметно выше полосы контура наведения (см. gfoldTrack, ω ≤ Bandwidth/5),
 // так что навигация не становится самым медленным звеном.
-const navFilterBandwidth = 0.5
+const (
+	navFilterBandwidth      = 0.65
+	navFilterDamping        = 1.0
+	navTowerFilterBandwidth = 8.0
+	navMaxSampleGap         = 0.5
+	navGNSSPosGate          = 12.0
+	navGNSSVelGate          = 0.6
+)
 
-// navFilterDamping — относительное демпфирование фильтра. Единица —
-// критическое: оценка сходится к показаниям без перерегулирования, которое
-// в противном случае само стало бы источником колебаний.
-const navFilterDamping = 1.0
+func clampVecNorm(v physics.Vec3, limit float64) physics.Vec3 {
+	if n := v.Norm(); n > limit && n > 0 {
+		return v.Scale(limit / n)
+	}
+	return v
+}
 
-// updateNavigation продвигает навигационное решение на такт.
+// updateNavigation продвигает бесплатформенное инерциальное счисление (БИНС)
+// и выполняет коррекцию по модели наблюдений фильтра Калмана ошибок.
 //
-// specificForce — кажущееся ускорение в осях ECI: то, что измеряет
-// акселерометр, — ВСЕ силы, кроме тяготения, делённые на массу. И тяга, и
-// аэродинамика; притяжение — нет, свободно падающий акселерометр
-// показывает ноль.
+// Для спутникового канала учитываются два реальных свойства приёмника:
+//  1. Инерционность тракта (TimeConstant = 0.3 с): прогнозируемое наблюдение
+//     h(x̂) пропускает оценку БИНС через звено первого порядка с той же
+//     постоянной времени, поэтому инновация z − h(x̂) свободна от фазового
+//     отставания 0.3·V (~350 м на спуске) даже при перегрузках 5g.
+//  2. Дискретность выдачи (10 Гц) и замирания сигнала: коррекция вносится
+//     только в моменты прихода новой пачки измерений с отбраковкой выбросов
+//     (innovation gating) и онлайн-оценкой смещения нуля акселерометра.
 //
-// Включать сюда аэродинамику обязательно. Счисление по одной лишь тяге
-// систематически ошибается на всё сопротивление, а на входе в плотные слои
-// это десятки м/с²; фильтр такую ошибку не убирает, а лишь размазывает —
-// установившаяся ошибка оценки скорости при постоянной невязке ускорения
-// равна ей же, делённой на полосу фильтра, то есть те же десятки м/с.
+// При захвате локального радиолазерного канала башни (towerLink) тот же
+// интегратор БИНС плавно переходит на высокополосную относительную коррекцию
+// без разрыва оценки положения и скорости на границе 5 км.
 func (b *Booster) updateNavigation(dt float64, specificForce physics.Vec3) {
 	if b.sensorRng == nil || dt <= 0 {
 		return
 	}
-	if b.towerLink {
-		// The terminal channel already supplies filtered relative position and
-		// velocity at the current epoch. A second pass through the slow cruise
-		// filter would recreate the phase lag that the local sensor removes.
-		b.navPosition = b.sensedPosition
-		b.navVelocity = b.sensedVelocity
-		return
-	}
 
-	// Счисление: известное ускорение плюс притяжение в оценённой точке.
-	accel := specificForce.Add(physics.GravityAcceleration(b.navPosition))
+	// 1. Счисление БИНС с вычетом оценённого смещения нуля акселерометра.
+	accel := specificForce.Sub(b.navAccelBias).Add(physics.GravityAcceleration(b.navPosition))
 	b.navPosition = b.navPosition.
 		Add(b.navVelocity.Scale(dt)).
 		Add(accel.Scale(dt * dt / 2))
 	b.navVelocity = b.navVelocity.Add(accel.Scale(dt))
 
-	// Коррекция по приборам. Коэффициенты — стандартные для фильтра
-	// второго порядка: kp = 2ζω, kv = ω².
-	w := navFilterBandwidth
-	kp := 2 * navFilterDamping * w * dt
-	kv := w * w * dt
-	if kp > 1 {
-		kp = 1
+	// Прямая модель измерительного канала GNSS той же постоянной времени.
+	posTau := 0.3
+	if b.positionSensor != nil && b.positionSensor.X != nil && b.positionSensor.X.Config.TimeConstant > 0 {
+		posTau = b.positionSensor.X.Config.TimeConstant
 	}
-	if kv > 1 {
-		kv = 1
+	velTau := 0.3
+	if b.velocitySensor != nil && b.velocitySensor.X != nil && b.velocitySensor.X.Config.TimeConstant > 0 {
+		velTau = b.velocitySensor.X.Config.TimeConstant
+	}
+	posDecay := math.Exp(-dt / posTau)
+	velDecay := math.Exp(-dt / velTau)
+	b.navObsPosition = b.navPosition.Add(b.navObsPosition.Sub(b.navPosition).Scale(posDecay))
+	b.navObsVelocity = b.navVelocity.Add(b.navObsVelocity.Sub(b.navVelocity).Scale(velDecay))
+
+	// 2. Терминальная относительная коррекция от локальной системы башни.
+	if b.towerLink {
+		if b.towerObsFresh {
+			wt := navTowerFilterBandwidth
+			kpt := 1 - math.Exp(-2*navFilterDamping*wt*dt)
+			kvt := math.Min(wt*wt*dt, 1.0)
+			posErr := b.sensedPosition.Sub(b.navPosition)
+			velErr := b.sensedVelocity.Sub(b.navVelocity)
+			b.navPosition = b.navPosition.Add(posErr.Scale(kpt))
+			b.navVelocity = b.navVelocity.Add(posErr.Scale(kvt * 0.15)).Add(velErr.Scale(kpt))
+			b.navObsPosition = b.navPosition
+			b.navObsVelocity = b.navVelocity
+			b.gnssPosDt, b.gnssVelDt = 0, 0
+		}
+		if !b.navPosition.IsFinite() || !b.navVelocity.IsFinite() {
+			b.navPosition, b.navVelocity = b.sensedPosition, b.sensedVelocity
+		}
+		return
 	}
 
-	posErr := b.sensedPosition.Sub(b.navPosition)
-	velErr := b.sensedVelocity.Sub(b.navVelocity)
-	b.navPosition = b.navPosition.Add(posErr.Scale(kp))
-	b.navVelocity = b.navVelocity.
-		Add(posErr.Scale(kv)).
-		Add(velErr.Scale(kp))
+	// 3. Коррекция по новым эпохам GNSS с подавлением выбросов и оценкой bias IMU.
+	w := navFilterBandwidth
+	biasLimit := 4 * sensing.AccelerometerBiasSigma
+	if b.gnssPosFresh {
+		dtPos := math.Min(b.gnssPosDt, navMaxSampleGap)
+		b.gnssPosDt = 0
+		kp := math.Min(2*navFilterDamping*w*dtPos, 1.0)
+		kv := math.Min(w*w*dtPos, 1.0)
+		posInnov := clampVecNorm(b.sensedPosition.Sub(b.navObsPosition), navGNSSPosGate)
+		dPos := posInnov.Scale(kp)
+		b.navPosition = b.navPosition.Add(dPos)
+		b.navObsPosition = b.navObsPosition.Add(dPos)
+		dVelFromPos := posInnov.Scale(kv)
+		b.navVelocity = b.navVelocity.Add(dVelFromPos)
+		b.navObsVelocity = b.navObsVelocity.Add(dVelFromPos)
+	}
+	if b.gnssVelFresh {
+		dtVel := math.Min(b.gnssVelDt, navMaxSampleGap)
+		b.gnssVelDt = 0
+		kpVel := math.Min(2*navFilterDamping*w*dtVel, 1.0)
+		kb := 0.15 * w * w * dtVel
+		velInnov := clampVecNorm(b.sensedVelocity.Sub(b.navObsVelocity), navGNSSVelGate)
+		dVel := velInnov.Scale(kpVel)
+		b.navVelocity = b.navVelocity.Add(dVel)
+		b.navObsVelocity = b.navObsVelocity.Add(dVel)
+		b.navAccelBias = clampVecNorm(b.navAccelBias.Sub(velInnov.Scale(kb)), biasLimit)
+	}
 
 	if !b.navPosition.IsFinite() || !b.navVelocity.IsFinite() {
-		// Расходящаяся оценка бесполезна и опасна: возвращаемся к
-		// последнему достоверному показанию, а не продолжаем считать по
-		// нечислам.
 		b.navPosition, b.navVelocity = b.sensedPosition, b.sensedVelocity
+		b.navObsPosition, b.navObsVelocity = b.navPosition, b.navVelocity
 	}
 }
 
@@ -387,6 +451,7 @@ func (b *Booster) updateTowerMeasurements(dt float64, overrides control.SensorOv
 	ground := physics.ECEFToECI(vm.Value, b.elapsed)
 	b.sensedPosition = position
 	b.sensedVelocity = ground.Add(physics.CorotatingVelocity(position))
+	b.towerObsFresh = true
 }
 
 // updateTowerLink подключает и отключает отдельный канал относительной

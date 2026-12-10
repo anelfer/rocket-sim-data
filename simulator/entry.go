@@ -254,7 +254,7 @@ func (s *Simulation) updateEntry(nav orbit.NavState) {
 // Развернуть корпус только плавниками на такой скорости нельзя: нужен момент
 // от качания камер, а он есть лишь тогда, когда камеры работают. Тяга при этом
 // держится небольшой — задача развернуться, а не подскочить.
-const landingFlipThrottle = 0.45
+const landingFlipThrottle = 0.65
 
 // flipAltitude возвращает высоту начала разворота.
 func (s *Simulation) flipAltitude(nav orbit.NavState) float64 {
@@ -768,19 +768,29 @@ func (s *Simulation) entryTarget(nav orbit.NavState) physics.Attitude {
 		return retrogradeAttitude(nav)
 
 	case orbit.PhaseLandingFlip, orbit.PhaseLandingBurn:
-		// Тяга направляется против движения относительно воздуха: так гасится
-		// и снижение, и снос.
-		//
-		// Именно относительно поверхности, а не инерциально и не относительно
-		// воздуха. Инерциальная скорость у земли на две трети состоит
-		// из вращения Земли, а воздушная у самой площадки перекошена ветром.
-		if nav.Altitude < 200 {
-			// У самой земли корпус доворачивается в вертикаль: садиться боком
-			// нельзя, а сноса к этому моменту почти не остаётся.
-			_, azimuth := nav.Frame.PitchAzimuth(nav.GroundRelativeVelocity)
-			return physics.Attitude{Pitch: 90, Yaw: azimuth, Roll: 0}
+		// Тяга направляется против движения относительно поверхности: так
+		// гасится и снижение, и снос. Инерциальная скорость у земли на две
+		// трети состоит из вращения Земли, а воздушная перекошена ветром.
+		retro := retrogradeGroundAttitude(nav)
+		if s.phase == orbit.PhaseLandingBurn && nav.Altitude < 750 {
+			// По мере гашения снижения остаточный ветровой снос наклоняет
+			// вектор путевой скорости к горизонту; плавный вывод уставки в
+			// вертикаль за несколько постоянных времени контура ориентации
+			// (ω_n = 0.5 рад/с) исключает боковой завал при касании опор.
+			alpha := physics.Clamp((750.0-nav.Altitude)/(750.0-420.0), 0, 1)
+			yaw := retro.Yaw
+			horiz := nav.GroundRelativeVelocity.Sub(
+				nav.Frame.Up.Scale(nav.GroundRelativeVelocity.Dot(nav.Frame.Up)))
+			if horiz.Norm() < 3.0 {
+				yaw = s.attitude.AttitudeIn(nav.Frame).Yaw
+			}
+			return physics.Attitude{
+				Pitch: retro.Pitch + alpha*(90.0-retro.Pitch),
+				Yaw:   yaw,
+				Roll:  0,
+			}
 		}
-		return retrogradeGroundAttitude(nav)
+		return retro
 	}
 
 	// Торможение брюхом. Угол атаки — это угол между продольной осью

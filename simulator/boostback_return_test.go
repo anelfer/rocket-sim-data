@@ -40,6 +40,126 @@ func newTestBooster(t *testing.T, position, velocity physics.Vec3, elapsed float
 	return NewBooster(cfg, position, velocity, elapsed, rng, sensorRng, 1, 290, physics.Quaternion{W: 1})
 }
 
+type returnWindClock struct {
+	epochs []float64
+}
+
+func (w *returnWindClock) Velocity(_ physics.Vec3, _, epoch float64) physics.Vec3 {
+	w.epochs = append(w.epochs, epoch)
+	return physics.Vec3{}
+}
+
+func TestCoastInterceptUsesForecastEpochForWind(t *testing.T) {
+	const elapsed = 350.0
+	position := physics.GeodeticToECEF(physics.Geodetic{Altitude: 6000})
+	velocity := physics.CorotatingVelocity(position).Sub(position.Unit().Scale(500))
+	b := newTestBooster(t, position, velocity, elapsed-2.5)
+	wind := &returnWindClock{}
+	b.predictionWind = wind
+	nav := orbit.NewNavState(position, velocity, physics.Vec3{}, 500000, 0, 0, elapsed, orbit.PhaseEntry)
+
+	if _, ok := b.predictCoastIntercept(nav, 5000, 0, 0); !ok {
+		t.Fatal("expected a descending altitude crossing")
+	}
+	if len(wind.epochs) < 2 || wind.epochs[0] != elapsed ||
+		wind.epochs[1] != elapsed+returnPredictionLowStep {
+		t.Fatalf("wind sampled at %v, want samples starting at %.2f s", wind.epochs, elapsed)
+	}
+}
+
+func TestSeparationFlipRefreshesReturnForecast(t *testing.T) {
+	const elapsed = 140.0
+	cfg := testBoosterConfig(t)
+	position := physics.ECEFToECI(physics.GeodeticToECEF(physics.Geodetic{
+		Latitude: cfg.LaunchLatitude, Longitude: cfg.LaunchLongitude + 0.3, Altitude: 70000,
+	}), elapsed)
+	frame := physics.NewLocalFrame(position)
+	velocity := physics.CorotatingVelocity(position).Add(frame.East.Scale(700)).Add(frame.Up.Scale(400))
+	b := newTestBooster(t, position, velocity, elapsed)
+	wind := &returnWindClock{}
+	b.predictionWind = wind
+	b.hotStageFlipKick(elapsed)
+	if len(wind.epochs) == 0 {
+		t.Fatal("separation flip did not use the forecast environment")
+	}
+	wind.epochs = nil
+
+	nav := orbit.NewNavState(position.Add(frame.East.Scale(100)), velocity, physics.Vec3{},
+		500000, 0, 0, elapsed, orbit.PhaseEntry)
+	if _, _, ok := b.boostbackHandoverErrors(nav); !ok || len(wind.epochs) == 0 {
+		t.Fatal("first onboard forecast at the separation epoch reused the flip forecast")
+	}
+}
+
+func TestBoostbackTrimKeepsSteeringLimitAfterApogeeCorrection(t *testing.T) {
+	const elapsed = 180.0
+	cfg := testBoosterConfig(t)
+	position := physics.ECEFToECI(physics.GeodeticToECEF(physics.Geodetic{
+		Latitude: cfg.LaunchLatitude, Longitude: cfg.LaunchLongitude + 0.4, Altitude: 97000,
+	}), elapsed)
+	frame := physics.NewLocalFrame(position)
+	velocity := physics.CorotatingVelocity(position).Add(frame.East.Scale(50)).Add(frame.Up.Scale(100))
+	b := newTestBooster(t, position, velocity, elapsed)
+	b.setBoostbackEngineGroup(boosterBoostbackTrim)
+	nav := orbit.NewNavState(position, velocity, physics.Vec3{}, 500000, 0, 0, elapsed, orbit.PhaseEntry)
+
+	if got := b.boostbackVerticalVelocityToGain(nav); got != 0 {
+		t.Fatalf("test requires an apogee already below the target, correction %.2f m/s", got)
+	}
+	command := b.boostbackUnconstrainedAccelCommand(nav)
+	downward := -command.Dot(frame.Up)
+	horizontal := command.Add(frame.Up.Scale(downward)).Norm()
+	if horizontal <= 0 || downward <= 0 || math.Atan2(horizontal, downward) > boostbackSteeringLimit+1e-9 {
+		t.Fatalf("trim exceeded its steering limit: lateral %.2f, downward %.2f m/s²", horizontal, downward)
+	}
+}
+
+func TestBoostbackRundownPreservesThrustDirection(t *testing.T) {
+	const elapsed = 180.0
+	position := physics.Vec3{X: physics.EarthRadius + 97000}
+	velocity := physics.Vec3{X: 340, Y: 550}
+	nav := orbit.NewNavState(position, velocity, physics.Vec3{}, 530000, 0, 0, elapsed, orbit.PhaseEntry)
+	thrustAccel := physics.Vec3{X: -20, Y: 3}
+
+	cut := boostbackRundownState(nav, thrustAccel, 0)
+	ballistic := boostbackRundownState(nav, physics.Vec3{}, 0)
+	if got := cut.Velocity.Sub(ballistic.Velocity); got.Sub(physics.Vec3{X: -3, Y: 0.45}).Norm() > 1e-9 {
+		t.Fatalf("rundown velocity change = %+v, want radial -3.00 and lateral 0.45 m/s", got)
+	}
+
+	hold := boostbackRundownState(nav, thrustAccel, 0.1)
+	ballistic = boostbackRundownState(nav, physics.Vec3{}, 0.1)
+	if got := hold.Velocity.Sub(ballistic.Velocity); got.Sub(physics.Vec3{X: -5, Y: 0.75}).Norm() > 1e-9 {
+		t.Fatalf("hold and rundown velocity change = %+v, want radial -5.00 and lateral 0.75 m/s", got)
+	}
+	if math.Abs(cut.Time-(elapsed+0.3)) > 1e-9 || math.Abs(hold.Time-(elapsed+0.4)) > 1e-9 {
+		t.Fatalf("predicted epochs = %.2f and %.2f s", cut.Time, hold.Time)
+	}
+}
+
+func TestTowerRelativeVelocityUsesRotatingAxes(t *testing.T) {
+	const elapsed = 375.0
+	cfg := testBoosterConfig(t)
+	pad := physics.Geodetic{Latitude: cfg.LaunchLatitude, Longitude: cfg.LaunchLongitude}
+	b := newTestBooster(t, physics.ECEFToECI(physics.GeodeticToECEF(pad), elapsed), physics.Vec3{}, elapsed)
+	const wantAlong, wantAcross = 30.0, -15.0
+	point := physics.ECEFToECI(b.tower.TargetECEF(), elapsed)
+	ground := b.tower.along.Scale(wantAlong).Add(b.tower.across.Scale(wantAcross))
+	groundECI := physics.ECEFToECI(ground, elapsed)
+	offset := b.attitude.Orientation.Rotate(physics.Vec3{X: 1}).Unit().Scale(b.tower.LugHeight)
+	nav := orbit.NewNavState(point.Sub(offset), groundECI.Add(physics.CorotatingVelocity(point)),
+		physics.Vec3{}, 500000, 0, 0, elapsed, orbit.PhaseEntry)
+
+	_, _, along, across := b.towerRelativeState(nav)
+	if math.Abs(along-wantAlong) > 1e-6 || math.Abs(across-wantAcross) > 1e-6 {
+		t.Fatalf("tower velocity: got (%.6f, %.6f), want (%.6f, %.6f)", along, across, wantAlong, wantAcross)
+	}
+	_, guidanceVelocity := b.finalDivertTargetState(nav)
+	if guidanceVelocity.Sub(groundECI).Norm() > 1e-6 {
+		t.Fatalf("guidance velocity: got %+v, want inertial %+v", guidanceVelocity, groundECI)
+	}
+}
+
 // TestBoostback_LaunchTargetMatchesConfig — Stage 4.11, п.1,11; Stage 4.12,
 // п.1: launch point сохраняется корректно — launchTarget обязан совпадать с
 // cfg.LaunchLatitude/LaunchLongitude (те же координаты, из которых

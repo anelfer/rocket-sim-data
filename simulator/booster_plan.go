@@ -138,10 +138,17 @@ type landingPlan struct {
 
 // updateLandingPlan пересчитывает план возврата.
 func (b *Booster) updateLandingPlan(nav orbit.NavState) {
-	if b.phase != BoosterCoast && b.phase != BoosterLandingBurn {
+	if b.phase != BoosterCoast && !b.landingPoweredPhase() {
 		return
 	}
 	if b.plan.Valid && b.elapsed-b.plan.UpdatedAt < landingPlanInterval {
+		return
+	}
+	if b.captureApproachActive() {
+		// Ignition and ballistic terminal probes no longer describe a
+		// controlled approach. The planner still monitors the selected engines.
+		b.plan.UpdatedAt = b.elapsed
+		b.decideLandingPlan(nav, landingPrediction{}, false)
 		return
 	}
 	vz, _ := descentComponents(nav)
@@ -259,6 +266,13 @@ func (b *Booster) poweredApproachLead(p landingPrediction) float64 {
 // TestBodyAeroSmallOffsetIsNotABrake) — отклонение здесь орган БОКОВОГО
 // управления, а не тормоз.
 func (b *Booster) planMissVector(nav orbit.NavState) (east, north, miss, flightTime float64) {
+	if nav.Altitude > boostbackHandoverAltitude {
+		if zem, ft, ok := b.boostbackHandoverForecast(nav, b.elapsed, b.ignitionAlignDelay(nav)); ok {
+			east = zem.Dot(nav.Frame.East)
+			north = zem.Dot(nav.Frame.North)
+			return east, north, math.Hypot(east, north), ft
+		}
+	}
 	impact, ok := b.predictCoastIntercept(nav, 0, 0, b.ignitionAlignDelay(nav))
 	if !ok {
 		nan := math.NaN()
@@ -266,6 +280,9 @@ func (b *Booster) planMissVector(nav orbit.NavState) (east, north, miss, flightT
 	}
 	ft := impact.FlightTime
 	target := physics.GeodeticToECEF(b.landingGroundAimPoint())
+	if b.abortReason == landingAbortNone && b.tower.along != (physics.Vec3{}) {
+		target = target.Add(b.tower.along.Scale(captureHandoverAlongOffset))
+	}
 	if b.phase == BoosterCoast && b.plan.ApproachLead > 0 {
 		horizontal := nav.GroundRelativeVelocity.Sub(nav.Frame.Up.Scale(nav.RadialVelocity))
 		if horizontal.Norm() > 1e-6 {
@@ -412,12 +429,12 @@ const landingPlanCommitHorizon = 45.0
 // planAbortReason — потеряна ли достижимость.
 func (b *Booster) planAbortReason(nav orbit.NavState, p landingPrediction, reachable bool) landingAbortReason {
 	// Камеры: терминальную группу собрать нечем.
-	terminal := landingEngineSequence[len(landingEngineSequence)-1]
+	terminal := b.terminalLandingEngineCount()
 
 	// Пауза удержания высоты — не потеря камер: они погашены по команде
 	// (updateHoverPulse) и зажгутся снова, как только ступень просядет.
 	// Та же оговорка, что и в landingAbortReason, и по той же причине.
-	if b.phase == BoosterLandingBurn && !b.hoverPaused {
+	if b.landingPoweredPhase() && !b.hoverPaused {
 		if live := b.propulsion.Commissioned - b.propulsion.EnginesOut; live < terminal {
 			return landingAbortEngines
 		}

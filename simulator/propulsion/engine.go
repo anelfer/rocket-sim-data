@@ -411,10 +411,20 @@ func (e *Engine) Update(dt float64, in EngineInput) {
 		trim = 1
 	}
 
+	// Согласование привода ТНА с дросселированием камеры по законам подобия
+	// центробежных насосов: для линейного масштабирования давления в камере
+	// (Pc ∝ throttle, ṁ ∝ throttle) напор насосов обязан меняться как throttle
+	// (ω ∝ √throttle), а мощность на валу P_нас ∝ ṁ·ΔP — круче квадрата с учётом
+	// противодавления и механических потерь, плюс дежурный пилотный расход
+	// газогенератора (~1.5 %) для устойчивого горения на глубоком дросселе.
+	gasGenCmd := 0.0
+	if throttle > 0 {
+		gasGenCmd = 0.015 + 0.985*math.Pow(throttle, 1.60)
+	}
 	cmd := ValveCommand{
 		Fuel:   throttle * trim,
 		Ox:     throttle,
-		GasGen: throttle,
+		GasGen: gasGenCmd,
 		Bypass: 0,
 	}
 
@@ -1008,7 +1018,7 @@ func RaptorConfig() EngineConfig {
 		MaxThrottle:         1.08,
 
 		StartupGasGenRamp:          1.8,
-		MinChamberPressureFraction: 0.15,
+		MinChamberPressureFraction: 0.11,
 
 		// Выхлопа за борт нет: скорость истечения газогенератора не участвует
 		// в расчёте, но поле оставлено нулевым осознанно, а не забыто.

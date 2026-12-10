@@ -139,6 +139,10 @@ type landingPrediction struct {
 
 	// Schedule — последовательность групп камер, которую прогноз назначил.
 	Schedule []int
+	// ScheduleAt is the time from ignition at which each group in Schedule
+	// first becomes active. It allows the convex landing problem to use the
+	// same independently predicted, non-increasing actuator envelope.
+	ScheduleAt []float64
 }
 
 // coastAngleOfAttack возвращает текущую команду пассивного участка:
@@ -221,10 +225,8 @@ func descentComponents(nav orbit.NavState) (vz, vh float64) {
 func (b *Booster) predictLanding(nav orbit.NavState,
 	ignitionAltitude, aoaCoast, alignTime float64) landingPrediction {
 	stage := b.Config.FirstStage
-	radius := b.Config.Diameter / 2
-	frontal := math.Pi * radius * radius
-	side := b.Config.FirstStageLength * b.Config.Diameter
-	minThrottle := b.minThrottle()
+	side := b.aeroSideArea()
+	minThrottle := b.minimumPhysicalThrustFraction()
 
 	dry := b.dryMass()
 	// Прогноз посадки — бортовой расчёт, и стартует он от бортовой ОЦЕНКИ
@@ -240,11 +242,24 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 	// предсказанным массе, скорости и высоте (см. landingIgnitionGroupFor).
 	groupIdx := 0
 	groupChosen := false
+	lastGroupChangeAt := math.Inf(-1)
+	if b.landingPoweredPhase() && b.landingGroupIndex >= 0 &&
+		b.landingGroupIndex < len(landingEngineSequence) {
+		groupIdx = b.landingGroupIndex
+		groupChosen = true
+		lastGroupChangeAt = -b.landingGroupDwell
+	}
 
 	out := landingPrediction{MinMargin: math.Inf(1)}
+	if groupChosen {
+		out.ArrivalGroup = landingEngineSequence[groupIdx]
+	}
 	travel := 0.0
 	burning := true
 	runUp := boosterIgnitionLeadTime
+	if b.landingPoweredPhase() {
+		runUp = 0
+	}
 
 	// applied — фактически достигнутая прогнозом тяга (м/с²). Выход камер
 	// на режим учитывается ниже через runUp. Отдельного фильтра команды тут
@@ -350,6 +365,7 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 		// траектории: торможение против скорости и подъёмная сила поперёк
 		// неё (physics.BodyAeroSplit). Считать всю силу торможением значило
 		// бы обещать торможение, которого у отклонённого корпуса нет.
+		frontal := b.aeroFrontalArea(mach)
 		full := q * physics.BodyDragArea(mach, aoa, frontal, side) / mass
 		axialShare, lateralShare := physics.BodyAeroSplit(mach, aoa, frontal, side)
 		dragAcc := full * axialShare
@@ -371,6 +387,7 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 			if !groupChosen {
 				groupChosen = true
 				groupIdx = landingIgnitionGroupFor(left, v, mass, perEngine, g, dragAcc)
+				lastGroupChangeAt = 0
 				out.ArrivalGroup = landingEngineSequence[groupIdx]
 			}
 
@@ -399,26 +416,24 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 			// полёте (updateLandingEngineGroup): потребная тяга ушла ниже
 			// минимума текущей группы, а следующая ещё успевает погасить
 			// скорость на оставшемся пути.
-			for groupIdx < len(landingEngineSequence)-1 {
+			if groupIdx < len(landingEngineSequence)-1 &&
+				float64(i)*ignitionPredictStep-lastGroupChangeAt >= landingGroupDwellTime {
 				cur := float64(landingEngineSequence[groupIdx])
 				next := float64(landingEngineSequence[groupIdx+1])
-				if required >= perEngine*cur*minThrottle {
-					break
+				if required < perEngine*cur*minThrottle && required <= perEngine*next {
+					// The next group must still stop before the catch plane.
+					aNext := perEngine*next/mass - gAlong + dragAcc
+					if aNext > 0 && landingStoppingDistance(v, aNext) <= path {
+						groupIdx++
+						lastGroupChangeAt = float64(i) * ignitionPredictStep
+					}
 				}
-				// Та же доля располагаемого, что и в законе газа ниже:
-				// проверять переход по ПОЛНОЙ тяге меньшей группы, а
-				// тормозить потом на трёх четвертях — значит разрешать
-				// переход, который сам же закон газа исполнить не сможет.
-				aNext := perEngine*next/mass - gAlong + dragAcc
-				if aNext <= 0 || landingStoppingDistance(v, aNext) > path {
-					break
-				}
-				groupIdx++
 			}
 
 			if g := landingEngineSequence[groupIdx]; len(out.Schedule) == 0 ||
 				out.Schedule[len(out.Schedule)-1] != g {
 				out.Schedule = append(out.Schedule, g)
+				out.ScheduleAt = append(out.ScheduleAt, float64(i)*ignitionPredictStep)
 			}
 
 			n := float64(landingEngineSequence[groupIdx])
@@ -471,6 +486,14 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 				out.IgnitionDemand = (need + gAlong) / full
 			}
 			want := physics.Clamp(need+gAlong, floor, full)
+			if groupIdx < len(landingEngineSequence)-1 && minThrottle*full >= gfoldDescentMargin*g && v > 38.0 {
+				// Промежуточные группы (13 и 5 камер) имеют Tmin > m·g и физически не
+				// могут завершить посадку без повторного набора высоты; их задача —
+				// активно сбросить кинетическую энергию до окна передачи управления
+				// терминальной группе 3 центральных двигателей, а не застревать на
+				// инварианте постоянного замедления d(need)/dt ≡ 0.
+				want = physics.Clamp(math.Max(need+gAlong, 0.78*full), floor, full)
+			}
 
 			// Выход на режим: пока камеры раскручиваются, тяга ниже
 			// номинала. Линейный рост от предела дросселирования — грубо,
@@ -580,6 +603,9 @@ func (b *Booster) landingBurnIgnitionAltitude(nav orbit.NavState) (altitude floa
 func (b *Booster) ignitionRecomputePeriod(nav orbit.NavState) float64 {
 	vz, _ := descentComponents(nav)
 	if vz <= 0 {
+		return ignitionRecomputeInterval
+	}
+	if b.ignitionAltValid && nav.Altitude > math.Max(b.ignitionAltCached, 5000.0)+3000.0 {
 		return ignitionRecomputeInterval
 	}
 	return physics.Clamp(ignitionRecomputeDrop/vz, ignitionRecomputeMin, ignitionRecomputeInterval)

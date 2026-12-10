@@ -1602,11 +1602,10 @@ function vehicleActionAllowed() {
 function switchVehicle(id) {
   if (!id || S.vehicle === id) return;
   S.vehicle = id;
-  // 3D-камера (S3.cameraTarget) сюда не привязана нарочно: за какой
-  // командой распоряжается левая панель и за чем следит камера — разные
-  // вопросы, у камеры теперь свой отдельный выбор («Корабль»/«Бустер»/
-  // «Оба», #scene-target в index.html) — можно управлять кораблём,
-  // разглядывая при этом бустер, и наоборот.
+  if (window.S3 && window.S3.cameraTarget !== 'both' && (id === 'ship' || id === 'booster')) {
+    window.S3.cameraTarget = id;
+    if (typeof window.drawScene3D === 'function') window.drawScene3D();
+  }
   $('#booster-card')?.classList.toggle('hidden', id !== 'booster');
 
   // Ship-cards ниже (блок двигателей, тяга, насосы, ориентация, ключевые
@@ -1689,7 +1688,11 @@ function renderBoosterPanel(b) {
     b.towerClosingVelocity < 0 ? 'warning' : 'normal');
   row('Верт. скорость', b.verticalVelocity, 0, 'м/с',
     b.verticalVelocity < -5 ? 'warning' : 'normal');
-  row('Тяга', (b.throttle || 0) * 100, 0, '%');
+  row('Команда газа', (b.throttle || 0) * 100, 0, '%');
+  row('Фактическая тяга', b.actualThrust / 1e6, 2, 'МН');
+  row('Тяга / вес', b.thrustToWeight, 2);
+  row(b.minimumThrustMeasured ? 'Мин. тяга (измерена)' : 'Мин. тяга (паспорт)',
+    b.minimumThrustFraction * 100, 1, '%');
   row('Двигателей', b.enginesRunning, 0);
   row('Топливо', b.fuelMass / 1000, 1, 'т');
   row('Газ наддува', b.ventGasMass, 0, 'кг');

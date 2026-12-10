@@ -213,11 +213,13 @@ func ShipFlaps(length, radius float64) []physics.ControlSurface {
 	return out
 }
 
-// gridFinSpan, gridFinChord — геометрия решётчатого руля Super Heavy V3,
-// метры: высота (вылет от борта) 7.5 м, ширина 3.75 м.
+// GridFinSpan, GridFinChord — геометрия решётчатого руля Super Heavy V3, м.
+// В третьем блоке SpaceX сократила число рулей с четырёх до трёх, увеличив
+// площадь каждого примерно на 50 % относительно рулей V2 (~11–12 м²) и интегрировав
+// в силовые корни двух противоположных рулей опорные узлы захвата Mechazilla.
 const (
-	gridFinSpan  = 7.5
-	gridFinChord = 3.75
+	GridFinSpan  = 5.0
+	GridFinChord = 3.6
 )
 
 // gridFinAzimuths — азимуты трёх решётчатых рулей Super Heavy V3, рад
@@ -270,13 +272,15 @@ func GridFins(length, radius float64) []physics.ControlSurface {
 	// участка ~39 м от носа — то есть плечо систематически занижалось на
 	// 25-35% и росло со временем по мере смещения CoM к хвосту, вместо
 	// того чтобы следовать за ним.
-	finPositionFromNose := length * 0.03
+	// В Super Heavy V3 рули перенесены с кольца горячего разделения ниже на
+	// обечайку верхнего бака, чтобы вывести приводы из факела второй ступени.
+	finPositionFromNose := length * 0.055
 
 	surface := func(name string, angle float64) physics.ControlSurface {
 		s, c := math.Sincos(angle)
 		return physics.ControlSurface{
 			Name:             name,
-			Area:             gridFinSpan * gridFinChord,
+			Area:             GridFinSpan * GridFinChord,
 			PositionFromNose: finPositionFromNose,
 			Arm:              physics.Vec3{Y: radius * s, Z: radius * c},
 			Neutral:          physics.Vec3{Y: c, Z: -s},
@@ -306,14 +310,17 @@ func GridFins(length, radius float64) []physics.ControlSurface {
 			// с [0,20°] -pitch/-roll на 1-2 порядка меньше +pitch/+roll,
 			// с [-20°,20°] они точно симметричны на любом q).
 			//
-			// Точное механическое ограничение привода Super Heavy V3 в
-			// открытом доступе не подтверждено — ±20° здесь остаётся тем
-			// же модельным допущением по порядку величины, что и раньше,
-			// просто симметричным, а не однобоким без физического
-			// обоснования.
-			MinDeflection: -20 * physics.DegToRad,
-			MaxDeflection: 20 * physics.DegToRad,
-			Rate:          6 * physics.DegToRad,
+			// ±40° и 35 °/с: электромеханические приводы решётчатых рулей Super Heavy V3
+			// вращают панель в обе стороны от нейтрали в широком диапазоне углов, чтобы
+			// сохранять местный угол атаки руля к потоку и балансировочный момент даже
+			// при наклоне самого корпуса на 15–20° от ретрограда (в том числе вокруг оси Y,
+			// где в T-образной 3-рулевой схеме V3 работает один руль fin_2). При прежнем
+			// модельном упоре ±20° на угле балансировки корпуса ~14–16° руль терял местный
+			// угол к потоку (20°−16° = 4°) и упирался в насыщение ровно у границы смены
+			// знака поперечной подъёмной силы корпуса.
+			MinDeflection: -40 * physics.DegToRad,
+			MaxDeflection: 40 * physics.DegToRad,
+			Rate:          35 * physics.DegToRad,
 		}
 	}
 

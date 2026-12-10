@@ -518,7 +518,7 @@ func (b *Booster) predictSlewDiagnostic(nav orbit.NavState) {
 	b.slewCheckpoints = checkpoints
 
 	impactNow := math.NaN()
-	if miss, _, _, ok := b.boostbackHandoverErrors(nav); ok {
+	if miss, _, ok := b.boostbackHandoverErrors(nav); ok {
 		impactNow = -miss.Dot(b.boostbackReturnDirection(nav))
 	}
 	impactAfter, ok := b.predictedImpactFrom(nav, slew)
@@ -550,19 +550,10 @@ func (b *Booster) predictSlewDiagnostic(nav orbit.NavState) {
 func (b *Booster) predictedImpactFrom(nav orbit.NavState, slew boostbackSlewResult) (float64, bool) {
 	slewNav := orbit.NewNavState(slew.Position, slew.Velocity, physics.Vec3{},
 		slew.Mass, 0, cfgVacuumISP(b.Config), b.elapsed+slew.SlewTime, orbit.PhaseEntry)
-	intercept, found := b.predictCoastIntercept(slewNav, towerLinkAltitude, 0, 0)
+	miss, _, found := b.boostbackHandoverForecast(slewNav, slewNav.Time, 0)
 	if !found {
 		return 0, false
 	}
-
-	targetGeo := b.landingGroundAimPoint()
-	targetGeo.Altitude = towerLinkAltitude
-	target := physics.GeodeticToECEF(targetGeo)
-	futureTime := b.elapsed + slew.SlewTime + intercept.FlightTime
-	delta := physics.ECIToECEF(intercept.Position, futureTime).Sub(target)
-	local := physics.NewLocalFrame(target)
-	east, north, _ := local.Decompose(delta)
-	miss := nav.Frame.East.Scale(east).Add(nav.Frame.North.Scale(north))
 
 	returnDir := b.boostbackReturnDirection(nav)
 	return -miss.Dot(returnDir), true

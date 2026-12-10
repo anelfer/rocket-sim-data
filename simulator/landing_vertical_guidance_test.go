@@ -103,9 +103,11 @@ func TestVerticalGuidance_HeavierNeedsMoreThrust(t *testing.T) {
 	const altitude, descent = 1200.0, 400.0
 
 	b.state.FuelMass = 50000
+	b.sensedFuelMass = b.state.FuelMass
 	light := primeRequiredThrust(b, navAt(altitude, descent))
 
 	b.state.FuelMass = 200000
+	b.sensedFuelMass = b.state.FuelMass
 	heavy := primeRequiredThrust(b, navAt(altitude, descent))
 
 	if !(heavy > light) {

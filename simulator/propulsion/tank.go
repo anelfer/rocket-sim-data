@@ -584,8 +584,8 @@ func (t *Tank) updateLine(dt, consumption float64, env TankEnvironment) {
 // в гладком баке мало, и именно поэтому в баки ставят перегородки.
 func (t *Tank) updateSlosh(dt float64, env TankEnvironment) {
 	fill := t.FillFraction()
-	if fill < 0.02 || fill > 0.995 {
-		// Почти пустой или полностью залитый бак не плещется.
+	if t.HeaderFeed || fill < 0.02 || fill > 0.995 {
+		// Почти пустой, полностью залитый или расходный (HeaderFeed) бак не плещется.
 		t.SloshAmplitude *= math.Exp(-dt / 2)
 		t.SloshVelocity *= math.Exp(-dt / 2)
 		t.CenterOfMassOffset = 0

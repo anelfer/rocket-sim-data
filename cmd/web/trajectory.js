@@ -52,6 +52,8 @@ const EVENT_STYLE = {
   'entry-burn':      { c: '#a970d8', t: 'Вход в атмосферу' },
   'landing-flip':    { c: '#f0a05a', t: 'Посадочный разворот' },
   'landing-burn':    { c: '#d9a441', t: 'Посадочный импульс' },
+  'caught':          { c: '#3ad07a', t: 'Захват башней' },
+  'catch-missed':    { c: '#d9534f', t: 'Захват отменён' },
   'touchdown':       { c: '#4ea87a', t: 'Касание' },
   'destroyed':       { c: '#d9534f', t: 'Разрушение' },
   'prelaunch':       { c: '#5d6b7d', t: 'На столе' },
@@ -197,8 +199,12 @@ function onRunLoaded(keepView, live) {
   // Промах бустера — расстояние последней записанной точки до цели.
   // Берётся из самих данных, а не считается заново на странице.
   const b = run.booster;
-  document.getElementById('tj-miss').textContent =
-    b.length ? fmtDist(b[b.length - 1].dr) : '—';
+  const lastB = b.length ? b[b.length - 1] : null;
+  document.getElementById('tj-miss').textContent = !lastB
+    ? '—'
+    : lastB.phase === 'Caught'
+      ? `Захват (${fmtDist(lastB.dr)})`
+      : fmtDist(lastB.dr);
 
   // Камера сбрасывается только при смене прогона. Точки при слежении
   // дописываются в конец, и вид обязан остаться там, куда его поставили.

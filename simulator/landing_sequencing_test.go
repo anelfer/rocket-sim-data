@@ -86,6 +86,7 @@ func landingBoosterOnGroup(t *testing.T, seed int64, group int) *Booster {
 	// значение делает тест самодостаточным тем же способом, что и обнуление
 	// RequestedTorque выше.
 	b.state.FuelMass = 400000
+	b.sensedFuelMass = b.state.FuelMass
 	return b
 }
 
@@ -117,6 +118,7 @@ func TestLandingSequence_A_NominalDownselect(t *testing.T) {
 	startFuel := b.state.FuelMass
 	for i, descent := range descents {
 		b.state.FuelMass = startFuel * (1 - float64(i)/float64(len(descents)))
+		b.sensedFuelMass = b.state.FuelMass
 		nav := navAt(altitude, descent)
 		// Несколько тактов на каждой скорости — переход требует dwell.
 		for j := 0; j < 20; j++ {
@@ -191,6 +193,7 @@ func TestLandingSequence_C_NoReverseAfter5To3(t *testing.T) {
 	// физически невозможен. Модельно уменьшаем запас топлива, как это уже
 	// произошло бы к этой точке импульса.
 	b.state.FuelMass *= 0.05
+	b.sensedFuelMass = b.state.FuelMass
 
 	for i := 0; i < 40; i++ {
 		b.updateLandingEngineGroup(navAt(altitude, 20), 0.1)

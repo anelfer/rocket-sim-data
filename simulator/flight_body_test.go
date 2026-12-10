@@ -36,7 +36,10 @@ func TestVehiclesExistBeforeLaunch(t *testing.T) {
 	if math.Abs(s.dryMass+s.state.FuelMass-total) > 1e-6 {
 		t.Fatal("stack mass double-counts or omits ship")
 	}
-	if s.Snapshot().Booster != nil {
+	if s.Snapshot().Booster == nil || s.Snapshot().Booster.Phase != BoosterAttached.String() {
+		t.Fatal("attached booster must publish Attached phase before separation")
+	}
+	if s.detachedBooster() != nil {
 		t.Fatal("attached booster published as an independent returning vehicle")
 	}
 }

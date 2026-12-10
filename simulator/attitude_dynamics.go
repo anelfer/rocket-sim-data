@@ -399,6 +399,21 @@ type AttitudeInput struct {
 	// не создаёт и не должен: там закон не включается.
 	AggressiveSlew bool
 
+	// DesiredLateralForce — желаемая боковая сила от РУЛЕЙ (не от тяги),
+	// местные оси East/North/Up, Н. Ставит только бустер, и только на двух
+	// фазах возврата: посадочном импульсе (см. booster.go,
+	// terminalLateralAccelCmd — терминальное наведение просит рули взять
+	// на себя часть бокового сноса вместо того, чтобы всю коррекцию молча
+	// тащил наклон тяги) и пассивном участке (coastLateralAccelCmd —
+	// Stage 4.17, наведение к прогнозному состоянию на розжиге, пока
+	// двигатели ещё выключены, а скоростной напор уже даёт рулям реальную
+	// власть). Раскладка — SurfaceSet.AllocateForceTorque на обеих фазах.
+	//
+	// Нулевой вектор (по умолчанию, весь остальной полёт и корабль)
+	// оставляет прежний путь: рули раскладываются только на момент
+	// (SurfaceSet.Allocate), как и всегда.
+	DesiredLateralForce physics.Vec3
+
 	// Controllable сообщает, что рулевой тракт работоспособен.
 	//
 	// Без тяги качать нечем: управляющий момент создаётся отклонением вектора
@@ -713,10 +728,21 @@ func (a *VehicleAttitude) integrate(dt float64, in AttitudeInput) {
 		// заваливание корпуса идёт от другой причины: момент качания камер
 		// на этом режиме в разы меньше опрокидывающего. Ставить её имеет
 		// смысл вместе с решением той причины, а не вперёд него.
+		// Боковая составляющая силы обязана быть физически согласована с
+		// запрашиваемым моментом (M = r × F на плече in.GimbalArm): для
+		// хвостового блока камер M_Y = +arm·F_Z и M_Z = -arm·F_Y. Прежняя
+		// подстановка T·err без демпфирующего члена (-kd·ω) подавала в МНК
+		// чистый пропорциональный сигнал против тормозящего момента ПД-контура
+		// и раскачивала ступень в автоколебания на малочисленных группах камер.
+		latY, latZ := 0.0, 0.0
+		if in.GimbalArm > 1e-3 {
+			latY = -wantYaw / in.GimbalArm
+			latZ = wantPitch / in.GimbalArm
+		}
 		desiredForce := physics.Vec3{
 			X: forceScale,
-			Y: -forceScale * errYaw,
-			Z: forceScale * errPitch,
+			Y: latY,
+			Z: latZ,
 		}
 
 		desiredTorque := physics.Vec3{X: wantRoll, Y: wantPitch, Z: wantYaw}
@@ -837,7 +863,18 @@ func (a *VehicleAttitude) integrate(dt float64, in AttitudeInput) {
 
 		a.RequestedTorque = mcmd
 
-		a.Surfaces.Allocate(mcmd, airBody, in.DynamicPressure, in.Mach, comFromNose)
+		// Терминальное наведение посадочного импульса просит рули ещё и на
+		// боковую силу (DesiredLateralForce, местные оси) — совместная
+		// раскладка момент+сила, а не отдельный, слепой к ориентации закон.
+		// Нулевой вектор (весь остальной полёт) не меняет поведение вовсе:
+		// AllocateForceTorque сама сводится к обычному Allocate.
+		if in.DesiredLateralForce == (physics.Vec3{}) {
+			a.Surfaces.Allocate(mcmd, airBody, in.DynamicPressure, in.Mach, comFromNose)
+		} else {
+			fcmdBody := a.Orientation.RotateInverse(in.DesiredLateralForce)
+			a.Surfaces.AllocateForceTorque(mcmd, fcmdBody, terminalFinForceWeight,
+				airBody, in.DynamicPressure, in.Mach, comFromNose)
+		}
 
 		// Диагностика: момент, который дали бы поверхности ПРЯМО СЕЙЧАС на
 		// углах Command (до Advance) — см. PredictedSurfaceTorque. Тот же
@@ -886,6 +923,7 @@ func (a *VehicleAttitude) integrate(dt float64, in AttitudeInput) {
 		// (который остаётся быстрым и сырым — см. attitudeError): решение
 		// о расходе рабочего тела реальный борт тоже не принимает по
 		// одиночному отсчёту гироскопа.
+		limitRoll := cfg.RCSMoment * cfg.RollAuthority * 10
 		if a.SensedOrientation.Norm() > 1e-9 && dt > 0 {
 			const residualFilterTime = 1.5
 			decay := math.Exp(-dt / residualFilterTime)
@@ -1002,8 +1040,6 @@ func (a *VehicleAttitude) integrate(dt float64, in AttitudeInput) {
 			}
 			return byRate
 		}
-
-		limitRoll := cfg.RCSMoment * cfg.RollAuthority * 10
 
 		// Команда по скорости сглаживается так же и по той же причине, что
 		// и потребность ПД выше: она строится из ОШИБКИ ОРИЕНТАЦИИ и
@@ -1342,6 +1378,13 @@ const (
 	aggressiveSlewAuthorityMargin = 0.8
 )
 
+// terminalFinForceWeight — вес невязки по силе для AllocateForceTorque
+// (см. surfaces.go). Значение не калибровочное: иерархия момент/сила там
+// строится бюджетом (forceTorqueSlack), а не масштабом веса — см.
+// пояснение у AllocateForceTorque. Любое положительное число решает одну
+// и ту же задачу, 1.0 — просто самое простое.
+const terminalFinForceWeight = 1.0
+
 // aggressiveSlewPitchYaw — потребные угловые ускорения тангажа и рысканья
 // законом «заказывается угловая скорость» вместо потребного момента,
 // ОБЩИМ вектором на оба канала.
@@ -1484,9 +1527,11 @@ func (s *Simulation) updateAttitude(dt float64, target physics.Attitude,
 	// управляемости: при полёте брюхом центр давления лежит у середины
 	// корпуса, и если центр масс останется у двигателей, аэродинамический
 	// момент будет в сотни раз больше того, что могут дать плавники.
-	if s.inEntry() {
-		com = 0.50 // центр давления при полёте брюхом
-
+	switch s.phase {
+	case orbit.PhaseDeorbit, orbit.PhaseEntry:
+		com = 0.46 // носовые расходные баки приводят ЦМ к диапазону ЦД 0.44…0.50 при входе брюхом
+	case orbit.PhaseLandingFlip, orbit.PhaseLandingBurn:
+		com = 0.50
 	}
 
 	// Плечо качания: от центра масс до плоскости среза сопел.
@@ -1551,6 +1596,7 @@ func (s *Simulation) updateAttitude(dt float64, target physics.Attitude,
 		GimbalArm:          arm,
 		EngineRingRadius:   cfg.EngineRingRadius,
 		SloshLateralOffset: sloshOffset,
+		AggressiveSlew:     s.phase == orbit.PhaseLandingFlip,
 		Controllable:       thrust > 0,
 	})
 

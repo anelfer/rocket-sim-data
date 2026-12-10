@@ -202,7 +202,11 @@ func build(s Setup, m mode) (*socp.Problem, scales, weights, []float64) {
 		gb.Add(row, lay.accel(k, 0), -axis.X)
 		gb.Add(row, lay.accel(k, 1), -axis.Y)
 		gb.Add(row, lay.accel(k, 2), -axis.Z)
-		gb.Add(row, lay.sigma(k), math.Cos(s.ThetaMax))
+		theta := s.ThetaMax
+		if k < len(s.ThetaMaxNodes) {
+			theta = math.Min(theta, s.ThetaMaxNodes[k])
+		}
+		gb.Add(row, lay.sigma(k), math.Cos(theta))
 		h[row] = 0
 
 		// −z_k ≤ −z₀_k, то есть δ_k ≥ 0.

@@ -27,10 +27,12 @@ type EngineTelemetry struct {
 	MaxThrust   float64 `json:"maxThrust"`
 	MinThrust   float64 `json:"minThrust"`
 	ISP         float64 `json:"isp"`
-	ChamberTemp float64 `json:"chamberTemp"` // °C
-	NozzleTemp  float64 `json:"nozzleTemp"`  // °C
-	WallTemp    float64 `json:"wallTemp"`    // °C
-	TurbineTemp float64 `json:"turbineTemp"` // °C
+	ChamberTemp float64 `json:"chamberTemp"`           // °C
+	NozzleTemp  float64 `json:"nozzleTemp"`            // °C
+	WallTemp    float64 `json:"wallTemp"`              // °C
+	TurbineTemp float64 `json:"turbineTemp"`           // °C
+	GimbalPitch float64 `json:"gimbalPitch,omitempty"` // град
+	GimbalYaw   float64 `json:"gimbalYaw,omitempty"`   // град
 }
 
 // Telemetry — полный снимок состояния симуляции.
@@ -374,6 +376,14 @@ func (s *Simulation) buildTelemetryLocked() Telemetry {
 	t.Engines = make([]EngineTelemetry, len(s.engines))
 	for i := range s.engines {
 		e := s.engines[i]
+		gp, gy := 0.0, 0.0
+		if s.attitude.UsingEngineTVC && i < len(s.attitude.EngineGimbal) {
+			gp = s.attitude.EngineGimbal[i].Pitch * physics.RadToDeg
+			gy = s.attitude.EngineGimbal[i].Yaw * physics.RadToDeg
+		} else if e.Running {
+			gp = s.attitude.GimbalPitch * physics.RadToDeg
+			gy = s.attitude.GimbalYaw * physics.RadToDeg
+		}
 		t.Engines[i] = EngineTelemetry{
 			ID:          e.ID,
 			Running:     e.Running,
@@ -385,6 +395,8 @@ func (s *Simulation) buildTelemetryLocked() Telemetry {
 			NozzleTemp:  e.NozzleTempC(),
 			WallTemp:    e.WallTempC(),
 			TurbineTemp: e.TurbineTempC(),
+			GimbalPitch: gp,
+			GimbalYaw:   gy,
 		}
 	}
 
@@ -605,44 +617,63 @@ func (t Telemetry) Publish() {
 			phase = 1
 		case BoosterLandingBurn.String():
 			phase = 2
-		case BoosterSplashdown.String():
+		case BoosterFinalDivert.String():
 			phase = 3
-		case BoosterDestroyed.String():
+		case BoosterCatchMissed.String():
 			phase = 4
 		case BoosterCaught.String():
 			phase = 5
+		case BoosterSplashdown.String():
+			phase = 6
+		case BoosterDestroyed.String():
+			phase = 7
 		}
 
 		sample := metrics.BoosterSample{
-			Phase:                phase,
-			Altitude:             b.Altitude,
-			Latitude:             b.Latitude,
-			Longitude:            b.Longitude,
-			VerticalVelocity:     b.VerticalVelocity,
-			HorizontalVelocity:   b.HorizontalVelocity,
-			TowerClosingVelocity: b.TowerClosingVelocity,
-			TotalVelocity:        b.TotalVelocity,
-			Pitch:                b.Pitch,
-			Yaw:                  b.Yaw.Value(),
-			Roll:                 b.Roll.Value(),
-			AxisTilt:             b.AxisTilt.Value(),
-			AttitudeError:        b.AttitudeErrorAngle.Value(),
-			RollIntegrated:       b.RollIntegrated.Value(),
-			BodyRollRate:         b.BodyRollRate,
-			BodyPitchRate:        b.BodyPitchRate,
-			BodyYawRate:          b.BodyYawRate,
-			FuelMass:             b.FuelMass,
-			Throttle:             b.Throttle,
-			EnginesRunning:       float64(b.EnginesRunning),
-			VentGasMass:          b.VentGasMass,
-			Splashdown:           b.Splashdown,
-			Destroyed:            b.Destroyed,
-			SplashSpeed:          b.SplashSpeed,
-			Tilt:                 b.Tilt,
+			Phase:                         phase,
+			Altitude:                      b.Altitude,
+			Latitude:                      b.Latitude,
+			Longitude:                     b.Longitude,
+			VerticalVelocity:              b.VerticalVelocity,
+			HorizontalVelocity:            b.HorizontalVelocity,
+			TowerClosingVelocity:          b.TowerClosingVelocity,
+			TowerDistance:                 b.TowerDistance,
+			FinTowardTowerAccel:           b.FinTowardTowerAccel,
+			EngineTowardTowerAccel:        b.EngineTowardTowerAccel,
+			FinCommandTowardTowerAccel:    b.FinCommandTowardTowerAccel,
+			EngineCommandTowardTowerAccel: b.EngineCommandTowardTowerAccel,
+			TotalVelocity:                 b.TotalVelocity,
+			Pitch:                         b.Pitch,
+			Yaw:                           b.Yaw.Value(),
+			Roll:                          b.Roll.Value(),
+			AxisTilt:                      b.AxisTilt.Value(),
+			AttitudeError:                 b.AttitudeErrorAngle.Value(),
+			RollIntegrated:                b.RollIntegrated.Value(),
+			BodyRollRate:                  b.BodyRollRate,
+			BodyPitchRate:                 b.BodyPitchRate,
+			BodyYawRate:                   b.BodyYawRate,
+			FuelMass:                      b.FuelMass,
+			Throttle:                      b.Throttle,
+			ActualThrust:                  b.ActualThrust,
+			RequiredThrust:                b.RequiredThrust,
+			ThrustToWeight:                b.ThrustToWeight,
+			MinimumThrustFraction:         b.MinimumThrustFraction,
+			MinimumThrustMeasured:         b.MinimumThrustMeasured,
+			EnginesRunning:                float64(b.EnginesRunning),
+			VentGasMass:                   b.VentGasMass,
+			Splashdown:                    b.Splashdown,
+			Destroyed:                     b.Destroyed,
+			SplashSpeed:                   b.SplashSpeed,
+			Tilt:                          b.Tilt,
 
 			GfoldStatus:        gfoldStatusCode(b.GfoldStatus),
+			GuidanceSource:     boosterGuidanceSourceCode(b.GuidanceSource),
+			GfoldCommandDelta:  b.GfoldCommandDelta.Value(),
 			GfoldSolves:        float64(b.GfoldSolves),
 			GfoldFailures:      float64(b.GfoldFailures),
+			GfoldInfeasible:    float64(b.GfoldInfeasible),
+			GfoldSolverFailed:  float64(b.GfoldSolverFailed),
+			GfoldMissRejected:  float64(b.GfoldMissRejected),
 			GfoldMiss:          b.GfoldMiss,
 			FinTorqueRequested: b.FinTorqueRequested,
 			FinTorqueDelivered: b.FinTorqueDelivered,
@@ -838,6 +869,17 @@ func gfoldStatusCode(status string) float64 {
 		return 1
 	case "failed":
 		return 2
+	default:
+		return math.NaN()
+	}
+}
+
+func boosterGuidanceSourceCode(source string) float64 {
+	switch source {
+	case "gfold":
+		return 1
+	case "fallback":
+		return 0
 	default:
 		return math.NaN()
 	}

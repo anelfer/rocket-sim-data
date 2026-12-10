@@ -301,6 +301,140 @@ func (s *SurfaceSet) allocateLegacy(mcmd, airBody physics.Vec3, dynamicPressure,
 // в принципе достижимы по отдельности), и обычный перебор на неё уже не
 // жертвует другими осями ради constrained-to-zero компонента.
 func (s *SurfaceSet) allocateOptimal(mcmd, airBody physics.Vec3, dynamicPressure, mach, comFromNose float64) {
+	n := len(s.Surfaces)
+	if n > 8 {
+		s.allocateOptimalGeneric(mcmd, airBody, dynamicPressure, mach, comFromNose)
+		return
+	}
+	var colsBuf [8]int
+	var current [8]float64
+	nCols := 0
+	for i := 0; i < n; i++ {
+		if s.Manual[i] {
+			current[i] = s.Command[i]
+			continue
+		}
+		current[i] = s.Deflection[i]
+		colsBuf[nCols] = i
+		nCols++
+	}
+	if nCols == 0 {
+		return
+	}
+	cols := colsBuf[:nCols]
+	if dynamicPressure <= 0 || airBody == (physics.Vec3{}) {
+		for _, i := range cols {
+			s.Command[i] = current[i]
+		}
+		return
+	}
+
+	searchTorque := func(x0 [8]float64, target physics.Vec3, passes, gridSteps int) ([8]float64, physics.Vec3) {
+		x := x0
+		var t [8]physics.Vec3
+		for j := 0; j < n; j++ {
+			t[j] = s.Surfaces[j].Torque(x[j], airBody, dynamicPressure, mach, comFromNose)
+		}
+		sumT := func() physics.Vec3 {
+			total := physics.Vec3{}
+			for j := 0; j < n; j++ {
+				total = total.Add(t[j])
+			}
+			return total
+		}
+		for pass := 0; pass < passes; pass++ {
+			spanFraction := math.Ldexp(1.0, -pass)
+			for _, i := range cols {
+				minD, maxD := s.Surfaces[i].MinDeflection, s.Surfaces[i].MaxDeflection
+				span := maxD - minD
+				if span <= 0 {
+					continue
+				}
+				center := x[i]
+				lo := math.Max(minD, center-span*spanFraction)
+				hi := math.Min(maxD, center+span*spanFraction)
+				if pass == 0 {
+					lo, hi = minD, maxD
+				}
+				bestAngle := x[i]
+				bestTi := t[i]
+				d0 := sumT().Sub(target)
+				bestLoss := d0.Dot(d0)
+				fGrid := float64(gridSteps)
+				for step := 0; step <= gridSteps; step++ {
+					candidate := lo + (hi-lo)*float64(step)/fGrid
+					t[i] = s.Surfaces[i].Torque(candidate, airBody, dynamicPressure, mach, comFromNose)
+					d := sumT().Sub(target)
+					if l := d.Dot(d); l < bestLoss {
+						bestLoss = l
+						bestAngle = candidate
+						bestTi = t[i]
+					}
+				}
+				x[i] = bestAngle
+				t[i] = bestTi
+			}
+		}
+		return x, sumT()
+	}
+
+	var zero [8]float64
+	for i := 0; i < n; i++ {
+		if s.Manual[i] {
+			zero[i] = s.Command[i]
+		}
+	}
+	axisScale := [3]float64{}
+	mcmdArr := [3]float64{mcmd.X, mcmd.Y, mcmd.Z}
+	for k := 0; k < 3; k++ {
+		sign := 1.0
+		if mcmdArr[k] < 0 {
+			sign = -1
+		}
+		var probeTarget physics.Vec3
+		switch k {
+		case 0:
+			probeTarget = physics.Vec3{X: sign * probeHuge}
+		case 1:
+			probeTarget = physics.Vec3{Y: sign * probeHuge}
+		case 2:
+			probeTarget = physics.Vec3{Z: sign * probeHuge}
+		}
+		_, a := searchTorque(zero, probeTarget, probePasses, probeGridSteps)
+		var got float64
+		switch k {
+		case 0:
+			got = a.X
+		case 1:
+			got = a.Y
+		case 2:
+			got = a.Z
+		}
+		if gotSigned := got * sign; gotSigned > 0 {
+			axisScale[k] = gotSigned
+		}
+	}
+
+	target := physics.Vec3{
+		X: clampMagnitude(mcmd.X, axisScale[0]),
+		Y: clampMagnitude(mcmd.Y, axisScale[1]),
+		Z: clampMagnitude(mcmd.Z, axisScale[2]),
+	}
+
+	best, bestAch := searchTorque(current, target, mainPasses, mainGridSteps)
+	bestLoss := lossVec(bestAch, target)
+
+	fromZero, zeroAch := searchTorque(zero, target, mainPasses, mainGridSteps)
+	if l := lossVec(zeroAch, target); l < bestLoss {
+		best = fromZero
+	}
+
+	for _, i := range cols {
+		s.Command[i] = best[i]
+	}
+}
+
+func (s *SurfaceSet) allocateOptimalGeneric(mcmd, airBody physics.Vec3, dynamicPressure, mach, comFromNose float64) {
 	cols := make([]int, 0, len(s.Surfaces))
 	current := make([]float64, len(s.Surfaces))
 	for i := range s.Surfaces {
@@ -402,6 +536,367 @@ func (s *SurfaceSet) allocateOptimal(mcmd, airBody physics.Vec3, dynamicPressure
 	}
 }
 
+// -----------------------------------------------------------------------------
+// Совместная раскладка на момент И боковую силу (терминальное наведение
+// посадочного импульса, Stage 4.16).
+//
+// До сих пор решётчатые рули отрабатывали ТОЛЬКО момент (allocateOptimal):
+// боковая сила была побочным следствием того, какие углы понадобились для
+// удержания ориентации, а не отдельно командуемой величиной. Реальный
+// Super Heavy использует рули и для гашения бокового сноса, а не только
+// для стабилизации — с тремя T-образно расставленными рулями это не два
+// независимых закона (один на момент, другой на силу), а ОДНА общая задача
+// на три привода: степеней свободы меньше, чем целей.
+//
+// Приоритет строгий и в два прохода, а не единый взвешенный объектив:
+//
+//  1. Решить ТОЧНО ТАК ЖЕ, как allocateOptimal — момент, без какой-либо
+//     боковой силы вообще. Это даёт torqueFloor: то, чего контур ориентации
+//     способен достичь, если бы силы не существовало. Ничего в этом шаге не
+//     меняется по сравнению с уже провалидированным путём — orientation hold
+//     не может регрессировать хуже сегодняшнего.
+//  2. От найденного решения доуточнить в сторону силы, но НЕ давая невязке
+//     по моменту вырасти больше чем на forceTorqueSlack от floor. Превышение
+//     штрафуется несоразмерно (forceTorquePenaltyScale) — сила покупается
+//     только за счёт объективно свободного запаса, а не за счёт ориентации.
+//
+// Единый взвешенный объектив (momentLoss + w·forceLoss) был опробован и
+// отвергнут на этом же файле для похожей развязки в rateCommand/RCS —
+// см. историю там: одно и то же слагаемое, применённое безусловно, либо
+// игнорирует силу (момент численно на порядки больше), либо ворует у
+// ориентации ради силы, и куда именно качнётся, зависит от масштаба w,
+// который для разных q/mach разный. Двухшаговая иерархия с бюджетом не
+// зависит от масштаба: бюджет задан в ДОЛЯХ floor, а не в абсолютных Н·м.
+// -----------------------------------------------------------------------------
+
+// forceTorqueSlack — на сколько (в долях) невязке по моменту разрешено
+// вырасти от своего минимума ради силы. 5%: заметный запас для полировки,
+// но не настолько большой, чтобы ориентация ощутимо поплыла на глаз.
+//
+// forceTorquePenaltyScale — штраф за превышение бюджета, во сколько раз
+// больше самого floor. Взят заведомо огромным (не тонкая настройка, а
+// «дороже почти всегда»): перебор — не непрерывный градиентный метод, ему
+// не нужен плавный штраф, только чтобы превышение НИКОГДА не оказалось
+// выгоднее прироста по силе.
+const (
+	forceTorqueSlack        = 0.05
+	forceTorquePenaltyScale = 1e6
+)
+
+// AllocateForceTorque — allocateOptimal, расширенный на составную цель:
+// момент (mcmd, как и раньше) И боковая сила (fcmd, связанные оси, Н)
+// ОДНОВРЕМЕННО, с иерархией «момент прежде силы» — см. пояснение выше.
+//
+// forceWeight — вес невязки по силе ВНУТРИ бюджета (см. jointLoss ниже).
+// Пока невязка по моменту не превышает бюджет, штраф за превышение равен
+// нулю, и jointLoss фактически состоит из одного forceWeight·forceLoss —
+// поэтому его АБСОЛЮТНАЯ величина роли не играет (любое положительное
+// значение решает одну и ту же задачу), в отличие от единого взвешенного
+// объектива, где масштаб решал бы всё. Оставлен параметром ради
+// тестируемости и на случай будущей многоцелевой раскладки, а не потому,
+// что вызывающая сторона обязана его подбирать — booster.go передаёт 1.0.
+//
+// fcmd == нулевой вектор или набор без динамического плеча (плавники
+// корабля) — прежнее поведение без изменений, через обычный Allocate.
+func (s *SurfaceSet) AllocateForceTorque(mcmd, fcmd physics.Vec3, forceWeight float64,
+	airBody physics.Vec3, dynamicPressure, mach, comFromNose float64) {
+
+	if s == nil || len(s.Surfaces) == 0 {
+		return
+	}
+	if !s.Deployed {
+		for i := range s.Surfaces {
+			if !s.Manual[i] {
+				s.Command[i] = 0
+			}
+		}
+		return
+	}
+	if !s.hasDynamicLever() || fcmd == (physics.Vec3{}) {
+		s.Allocate(mcmd, airBody, dynamicPressure, mach, comFromNose)
+		return
+	}
+	n := len(s.Surfaces)
+	if n <= 8 {
+		var colsBuf [8]int
+		var current, zero [8]float64
+		nCols := 0
+		for i := 0; i < n; i++ {
+			if s.Manual[i] {
+				current[i] = s.Command[i]
+				zero[i] = s.Command[i]
+				continue
+			}
+			current[i] = s.Deflection[i]
+			colsBuf[nCols] = i
+			nCols++
+		}
+		if nCols == 0 {
+			return
+		}
+		cols := colsBuf[:nCols]
+		if dynamicPressure <= 0 || airBody == (physics.Vec3{}) {
+			for _, i := range cols {
+				s.Command[i] = current[i]
+			}
+			return
+		}
+
+		searchTorque := func(x0 [8]float64, target physics.Vec3, passes, gridSteps int) ([8]float64, physics.Vec3) {
+			x := x0
+			var t [8]physics.Vec3
+			for j := 0; j < n; j++ {
+				_, t[j] = s.Surfaces[j].ForceAndTorque(x[j], airBody, dynamicPressure, mach, comFromNose)
+			}
+			sumT := func() physics.Vec3 {
+				total := physics.Vec3{}
+				for j := 0; j < n; j++ {
+					total = total.Add(t[j])
+				}
+				return total
+			}
+			for pass := 0; pass < passes; pass++ {
+				spanFraction := math.Ldexp(1.0, -pass)
+				for _, i := range cols {
+					minD, maxD := s.Surfaces[i].MinDeflection, s.Surfaces[i].MaxDeflection
+					span := maxD - minD
+					if span <= 0 {
+						continue
+					}
+					center := x[i]
+					lo := math.Max(minD, center-span*spanFraction)
+					hi := math.Min(maxD, center+span*spanFraction)
+					if pass == 0 {
+						lo, hi = minD, maxD
+					}
+					bestAngle := x[i]
+					bestTi := t[i]
+					d0 := sumT().Sub(target)
+					bestLoss := d0.Dot(d0)
+					fGrid := float64(gridSteps)
+					for step := 0; step <= gridSteps; step++ {
+						candidate := lo + (hi-lo)*float64(step)/fGrid
+						_, t[i] = s.Surfaces[i].ForceAndTorque(candidate, airBody, dynamicPressure, mach, comFromNose)
+						d := sumT().Sub(target)
+						if l := d.Dot(d); l < bestLoss {
+							bestLoss = l
+							bestAngle = candidate
+							bestTi = t[i]
+						}
+					}
+					x[i] = bestAngle
+					t[i] = bestTi
+				}
+			}
+			return x, sumT()
+		}
+
+		axisScale := [3]float64{}
+		mcmdArr := [3]float64{mcmd.X, mcmd.Y, mcmd.Z}
+		for k := 0; k < 3; k++ {
+			sign := 1.0
+			if mcmdArr[k] < 0 {
+				sign = -1
+			}
+			var probeTarget physics.Vec3
+			switch k {
+			case 0:
+				probeTarget = physics.Vec3{X: sign * probeHuge}
+			case 1:
+				probeTarget = physics.Vec3{Y: sign * probeHuge}
+			case 2:
+				probeTarget = physics.Vec3{Z: sign * probeHuge}
+			}
+			_, a := searchTorque(zero, probeTarget, probePasses, probeGridSteps)
+			var got float64
+			switch k {
+			case 0:
+				got = a.X
+			case 1:
+				got = a.Y
+			case 2:
+				got = a.Z
+			}
+			if gotSigned := got * sign; gotSigned > 0 {
+				axisScale[k] = gotSigned
+			}
+		}
+		torqueTarget := physics.Vec3{
+			X: clampMagnitude(mcmd.X, axisScale[0]),
+			Y: clampMagnitude(mcmd.Y, axisScale[1]),
+			Z: clampMagnitude(mcmd.Z, axisScale[2]),
+		}
+
+		bestTorque, btAch := searchTorque(current, torqueTarget, mainPasses, mainGridSteps)
+		bestTorqueLoss := lossVec(btAch, torqueTarget)
+		if fromZero, zAch := searchTorque(zero, torqueTarget, mainPasses, mainGridSteps); lossVec(zAch, torqueTarget) < bestTorqueLoss {
+			bestTorque = fromZero
+			bestTorqueLoss = lossVec(zAch, torqueTarget)
+		}
+		torqueFloor := bestTorqueLoss
+		allowed := torqueFloor * (1 + forceTorqueSlack)
+		penalty := forceTorquePenaltyScale * math.Max(torqueFloor, 1)
+
+		x := bestTorque
+		var fArr, tArr [8]physics.Vec3
+		for j := 0; j < n; j++ {
+			fArr[j], tArr[j] = s.Surfaces[j].ForceAndTorque(x[j], airBody, dynamicPressure, mach, comFromNose)
+		}
+		evalJoint := func() float64 {
+			var tSum, fSum physics.Vec3
+			for j := 0; j < n; j++ {
+				tSum = tSum.Add(tArr[j])
+				fSum = fSum.Add(fArr[j])
+			}
+			dt := tSum.Sub(torqueTarget)
+			tLoss := dt.Dot(dt)
+			df := fSum.Sub(fcmd)
+			cost := forceWeight * df.Dot(df)
+			if over := tLoss - allowed; over > 0 {
+				cost += penalty * over
+			}
+			return cost
+		}
+		for pass := 0; pass < mainPasses; pass++ {
+			spanFraction := math.Ldexp(1.0, -pass)
+			for _, i := range cols {
+				minD, maxD := s.Surfaces[i].MinDeflection, s.Surfaces[i].MaxDeflection
+				span := maxD - minD
+				if span <= 0 {
+					continue
+				}
+				center := x[i]
+				lo := math.Max(minD, center-span*spanFraction)
+				hi := math.Min(maxD, center+span*spanFraction)
+				if pass == 0 {
+					lo, hi = minD, maxD
+				}
+				bestAngle := x[i]
+				bestFi, bestTi := fArr[i], tArr[i]
+				bestLoss := evalJoint()
+				fMainGrid := float64(mainGridSteps)
+				for step := 0; step <= mainGridSteps; step++ {
+					candidate := lo + (hi-lo)*float64(step)/fMainGrid
+					fArr[i], tArr[i] = s.Surfaces[i].ForceAndTorque(candidate, airBody, dynamicPressure, mach, comFromNose)
+					if l := evalJoint(); l < bestLoss {
+						bestLoss = l
+						bestAngle = candidate
+						bestFi, bestTi = fArr[i], tArr[i]
+					}
+				}
+				x[i] = bestAngle
+				fArr[i], tArr[i] = bestFi, bestTi
+			}
+		}
+		for _, i := range cols {
+			s.Command[i] = x[i]
+		}
+		return
+	}
+
+	cols := make([]int, 0, len(s.Surfaces))
+	current := make([]float64, len(s.Surfaces))
+	for i := range s.Surfaces {
+		if s.Manual[i] {
+			current[i] = s.Command[i]
+			continue
+		}
+		current[i] = s.Deflection[i]
+		cols = append(cols, i)
+	}
+	if len(cols) == 0 {
+		return
+	}
+
+	achievedBoth := func(angles []float64) (torque, force physics.Vec3) {
+		for i, surface := range s.Surfaces {
+			f, t := surface.ForceAndTorque(angles[i], airBody, dynamicPressure, mach, comFromNose)
+			torque = torque.Add(t)
+			force = force.Add(f)
+		}
+		return torque, force
+	}
+	achievedTorque := func(angles []float64) physics.Vec3 {
+		t, _ := achievedBoth(angles)
+		return t
+	}
+
+	// Directional authority по моменту — ТА ЖЕ проба, что и в
+	// allocateOptimal (см. её обоснование там): обрезает цель по каждой
+	// оси до реально достижимого, прежде чем solver вообще увидит момент.
+	zero := make([]float64, len(s.Surfaces))
+	axisScale := [3]float64{}
+	mcmdArr := [3]float64{mcmd.X, mcmd.Y, mcmd.Z}
+	for k := 0; k < 3; k++ {
+		sign := 1.0
+		if mcmdArr[k] < 0 {
+			sign = -1
+		}
+		var probeTarget physics.Vec3
+		switch k {
+		case 0:
+			probeTarget = physics.Vec3{X: sign * probeHuge}
+		case 1:
+			probeTarget = physics.Vec3{Y: sign * probeHuge}
+		case 2:
+			probeTarget = physics.Vec3{Z: sign * probeHuge}
+		}
+		x := coordinateDescentSearch(zero, cols, s.Surfaces, achievedTorque, probeTarget, probePasses, probeGridSteps)
+		a := achievedTorque(x)
+		var got float64
+		switch k {
+		case 0:
+			got = a.X
+		case 1:
+			got = a.Y
+		case 2:
+			got = a.Z
+		}
+		if gotSigned := got * sign; gotSigned > 0 {
+			axisScale[k] = gotSigned
+		}
+	}
+	torqueTarget := physics.Vec3{
+		X: clampMagnitude(mcmd.X, axisScale[0]),
+		Y: clampMagnitude(mcmd.Y, axisScale[1]),
+		Z: clampMagnitude(mcmd.Z, axisScale[2]),
+	}
+
+	// Шаг 1 — момент, буквально то же решение, что и allocateOptimal.
+	torqueLoss := func(x []float64) float64 {
+		d := achievedTorque(x).Sub(torqueTarget)
+		return d.Dot(d)
+	}
+	bestTorque := coordinateDescentMinimize(current, cols, s.Surfaces, torqueLoss, mainPasses, mainGridSteps)
+	bestTorqueLoss := torqueLoss(bestTorque)
+	if fromZero := coordinateDescentMinimize(zero, cols, s.Surfaces, torqueLoss, mainPasses, mainGridSteps); torqueLoss(fromZero) < bestTorqueLoss {
+		bestTorque = fromZero
+		bestTorqueLoss = torqueLoss(fromZero)
+	}
+	torqueFloor := bestTorqueLoss
+
+	// Шаг 2 — доуточнение в сторону силы, от найденного решения по моменту,
+	// с бюджетом на деградацию (см. константы выше).
+	allowed := torqueFloor * (1 + forceTorqueSlack)
+	penalty := forceTorquePenaltyScale * math.Max(torqueFloor, 1)
+	jointLoss := func(x []float64) float64 {
+		t, f := achievedBoth(x)
+		dt := t.Sub(torqueTarget)
+		tLoss := dt.Dot(dt)
+		df := f.Sub(fcmd)
+		cost := forceWeight * df.Dot(df)
+		if over := tLoss - allowed; over > 0 {
+			cost += penalty * over
+		}
+		return cost
+	}
+	best := coordinateDescentMinimize(bestTorque, cols, s.Surfaces, jointLoss, mainPasses, mainGridSteps)
+
+	for _, i := range cols {
+		s.Command[i] = best[i]
+	}
+}
+
 // lossVec — квадрат нормы невязки achieved-target, Н²·м².
 func lossVec(achieved, target physics.Vec3) float64 {
 	d := achieved.Sub(target)
@@ -437,11 +932,25 @@ const (
 func coordinateDescentSearch(x0 []float64, cols []int, surfaces []physics.ControlSurface,
 	achieved func([]float64) physics.Vec3, target physics.Vec3, passes, gridSteps int) []float64 {
 
-	x := append([]float64{}, x0...)
-	lossAt := func() float64 {
+	lossFn := func(x []float64) float64 {
 		d := achieved(x).Sub(target)
 		return d.Dot(d)
 	}
+	return coordinateDescentMinimize(x0, cols, surfaces, lossFn, passes, gridSteps)
+}
+
+// coordinateDescentMinimize — то же ядро перебора, что coordinateDescentSearch,
+// обобщённое на ПРОИЗВОЛЬНУЮ невязку lossFn, а не только |achieved(x)-target|²
+// по одному Vec3. Нужно AllocateForceTorque (см. ниже): там цель составная
+// (момент И сила с разными единицами и разным приоритетом), и её нельзя
+// свести к одному achieved()/target() без потери иерархии между ними.
+// coordinateDescentSearch остаётся тонкой обёрткой поверх этой функции —
+// поведение и результат для существующих вызовов не меняются, это чистый
+// рефакторинг.
+func coordinateDescentMinimize(x0 []float64, cols []int, surfaces []physics.ControlSurface,
+	lossFn func([]float64) float64, passes, gridSteps int) []float64 {
+
+	x := append([]float64{}, x0...)
 
 	for pass := 0; pass < passes; pass++ {
 		// Сетка сужается с каждым проходом вокруг текущего значения —
@@ -461,12 +970,12 @@ func coordinateDescentSearch(x0 []float64, cols []int, surfaces []physics.Contro
 			}
 
 			bestAngle := x[i]
-			bestLoss := lossAt()
+			bestLoss := lossFn(x)
 			for step := 0; step <= gridSteps; step++ {
 				candidate := lo + (hi-lo)*float64(step)/float64(gridSteps)
 				prev := x[i]
 				x[i] = candidate
-				l := lossAt()
+				l := lossFn(x)
 				if l < bestLoss {
 					bestLoss = l
 					bestAngle = candidate

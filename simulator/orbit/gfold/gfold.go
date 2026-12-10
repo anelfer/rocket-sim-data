@@ -85,6 +85,10 @@ type Vehicle struct {
 	// ThetaMax — предельный угол отклонения вектора тяги от опорного
 	// направления PointAxis, рад.
 	ThetaMax float64
+	// ThetaMaxNodes optionally tightens the pointing cone at each node. It
+	// lets the landing problem reserve time to return upright before contact
+	// instead of clipping a wide-angle solution only during execution.
+	ThetaMaxNodes []float64
 
 	// PointAxis — опорное направление для ограничения на угол тяги, в осях
 	// посадочной системы (обычно вертикаль (0,0,1)).

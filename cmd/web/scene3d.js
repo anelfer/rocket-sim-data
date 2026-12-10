@@ -42,7 +42,6 @@ const S3 = {
   fit: { ship: { key: null, base: null }, booster: { key: null, base: null } },
   drag: null,
   track: [],        // след трассы корабля на мини-глобусе, широта и долгота
-  lastTime: -1,
   ready: false,
   showGrid: true,
   showFlow: true,
@@ -249,7 +248,26 @@ function pushFrame(tel) {
   // отношения не имеют, и вести по ним часы нельзя.
   if (last && (tel.time || 0) < last.mt) resetClock();
 
-  S3.buf.push({ at: performance.now(), mt: tel.time || 0, tel });
+  // Лёгкий кадр сцены (SceneFrame) не возит за собой массив из 33 двигателей,
+  // чтобы оставаться компактным (<4 КБ). Переносим последнее известное
+  // состояние камер из полного снимка, чтобы факелы и наклон сопел TVC не
+  // мигали между полными снимками.
+  let stored = tel;
+  if (last?.tel) {
+    const keepShipEngines = !tel.engines && last.tel.engines && tel.enginesRunning !== 0;
+    const keepBoosterEngines = tel.booster && !tel.booster.engines &&
+      last.tel.booster?.engines && tel.booster.phase !== 'Coast' &&
+      tel.booster.phase !== 'Caught' && !tel.booster.destroyed;
+    if (keepShipEngines || keepBoosterEngines) {
+      stored = { ...tel };
+      if (keepShipEngines) stored.engines = last.tel.engines;
+      if (keepBoosterEngines) {
+        stored.booster = { ...tel.booster, engines: last.tel.booster.engines };
+      }
+    }
+  }
+
+  S3.buf.push({ at: performance.now(), mt: tel.time || 0, tel: stored });
   if (S3.buf.length > SCENE_BUFFER) S3.buf.shift();
 }
 
@@ -258,6 +276,19 @@ function resetClock() {
   S3.clock = 0;
   S3.rate = 0;
   S3.clockAt = 0;
+
+  // Перезапуск или перемотка: старый след и башня прошлого носителя не
+  // относятся к новому отсчёту. Раньше это решалось в collectTrack по
+  // t.time сглаженных, интерполированных часов рендера (S3.clock) — тот
+  // ход может на кадр-другой качнуться назад от одной только коррекции
+  // (blendFrames: (target - S3.clock) * 0.06), и при 60 кадрах/с это
+  // читалось как "перезапуск" много раз в секунду, гоняя fetch('/api/catch/tower')
+  // на каждый такой кадр. Здесь решение принимается ровно один раз — по
+  // тому же событию, что уже надёжно ловит pushFrame (сырое время из
+  // вебсокета пошло назад), а не по производной от него величине.
+  S3.track = [];
+  leaveCatchCamera();
+  loadTower();
 }
 
 /* Ход отрисовки живёт, пока вкладка на экране. */
@@ -418,6 +449,19 @@ function blendFrames() {
     };
   }
 
+  const blendEngines = (ea, eb) => {
+    if (!ea || !eb || ea.length !== eb.length) return eb || ea;
+    return eb.map((e, i) => ({
+      ...e,
+      thrust: mix(ea[i].thrust || 0, e.thrust || 0),
+      gimbalPitch: mix(ea[i].gimbalPitch || 0, e.gimbalPitch || 0),
+      gimbalYaw: mix(ea[i].gimbalYaw || 0, e.gimbalYaw || 0),
+    }));
+  };
+  if (a.engines || b.engines) {
+    out.engines = blendEngines(a.engines, b.engines);
+  }
+
   if (a.flaps && b.flaps && a.flaps.length === b.flaps.length) {
     out.flaps = b.flaps.map((f, i) => ({
       ...f, deflection: mix(a.flaps[i].deflection, f.deflection),
@@ -450,6 +494,9 @@ function blendFrames() {
       };
     }
 
+    if (ba.engines || bb.engines) {
+      out.booster.engines = blendEngines(ba.engines, bb.engines);
+    }
     if (ba.gridFins && bb.gridFins && ba.gridFins.length === bb.gridFins.length) {
       out.booster.gridFins = bb.gridFins.map((f, i) => ({
         ...f, deflection: mix(ba.gridFins[i].deflection, f.deflection),
@@ -661,6 +708,9 @@ function boosterHudLines(b, t) {
   ];
   if (fin) lines.push(`рули ${fin}`);
   if (b.phase === 'Caught') lines.push('ПОЙМАН БАШНЕЙ');
+  if (b.catchAbortReason) {
+    lines.push('ЗАХВАТ ОТМЕНЁН', b.catchAbortReason);
+  }
   lines.push(...catchLines(b.catch));
   if (b.destroyed) lines.push(b.catch && b.catch.catchImpact
     ? 'РАЗРУШЕН: удар о руки башни, двигатели выключены'
@@ -911,15 +961,18 @@ function vehicleFaces(faces, t, onlyStage, offset) {
   }
 
   if (onlyStage === 1) {
-    // Решётчатые рули бустера — свои крепления, не по развёртке ship-flaps
-    // (для них нет привязок в /api/vehicle/layout, только у ship-flapMounts).
-    if (t.gridFins?.length) gridFinFaces(faces, toWorld, t.gridFins, total, layout.diameter / 2);
+    // Решётчатые рули бустера — свои крепления, не по развёртке ship-flaps.
+    const fins = t.gridFins?.length ? t.gridFins : (layout.flaps ? [{}, {}, {}] : []);
+    if (fins.length) gridFinFaces(faces, toWorld, fins, total, layout.diameter / 2);
   } else {
+    // На полной связке Starship (до разделения) три нескладывающихся руля V3
+    // и подкрыльевые цапфы захвата уже стоят на первой ступени.
+    const stage1 = stages.find(s => s.index === 1);
+    if (stage1 && layout.flaps) {
+      const fins = t.booster?.gridFins?.length ? t.booster.gridFins : [{}, {}, {}];
+      gridFinFaces(faces, toWorld, fins, stage1.length, layout.diameter / 2);
+    }
     // Плавники корабля.
-    //
-    // До разделения телеметрия про них молчит: ими никто не управляет, они
-    // прижаты к борту. Но стоят они на корабле с самого старта, и не рисовать
-    // их на выведении — значит показывать не ту машину.
     const flaps = t.flaps?.length ? t.flaps : stowedFlaps(layout);
     if (flaps.length) flapFaces(faces, toWorld, { ...t, flaps }, layout, total);
 
@@ -964,44 +1017,75 @@ function vehicleFaces(faces, t, onlyStage, offset) {
    (радиус × поперёк потока), а рыскание (deflection) поворачивает эту
    плоскость вокруг радиальной оси щитка — так руление видно как
    разворот решётки, а не как её изгиб. */
-function gridFinFaces(faces, toWorld, fins, total, r) {
-  const station = total * 0.97;
+function gridFinFaces(faces, toWorld, fins, stageLen, r) {
+  // Станция и размеры синхронизированы с simulator/vehicle/surfaces.go:
+  // рули Super Heavy V3 (~5.0 × 3.6 м = 18 м²) стоят на 0.055 длины ниже
+  // верхнего среза первой ступени, а непосредственно под противоположными
+  // рулями fin_1 (0°) и fin_3 (180°) на уровне 0.93 длины расположены
+  // силовые цапфы захвата для рук Mechazilla.
+  const station = stageLen * 0.945;
+  const lugStation = stageLen * 0.93;
   const rad = Math.PI / 180;
-  const span = 7.5;   // вылет от борта наружу (по радиусу), м
-  const width = 3.75; // ширина решётки поперёк потока (по окружности), м
+  const span = 5.0;   // радиальный вылет руля V3 от борта, м
+  const width = 3.6;  // хорда/ширина решётки по окружности, м
+  const frameRim = 0.24;
+  const vaneHalf = 0.08;
 
-  // Те же азимуты, что и vehicle.gridFinAzimuths (simulator/vehicle/surfaces.go):
-  // fin_1/fin_3 друг напротив друга (0°/180°), fin_2 перпендикулярно (90°).
   const gridFinAzimuths = [0, Math.PI / 2, Math.PI];
 
   fins.forEach((f, i) => {
     const az = gridFinAzimuths[i] ?? (2 * Math.PI / fins.length) * i;
     const s = Math.sin(az), c = Math.cos(az);
-    // Орт «поперёк потока» в плоскости (y, z) на этом азимуте — касательная
-    // к окружности корпуса, перпендикулярная радиальному орту (s, c).
     const tc = c, ts = -s;
 
-    // Рыскание при рулении: поворот плоскости щитка вокруг его радиальной
-    // оси — часть поперечного размаха уходит в осевое смещение, и решётка
-    // видна развёрнутой, а не изогнутой.
     const openA = (f.deflection || 0) * rad;
     const cs = Math.cos(openA), sn = Math.sin(openA);
     const halfW = width / 2;
 
-    // rr — радиус от оси корпуса, t — координата вдоль ширины щитка
-    // в его собственной (повёрнутой рысканьем) плоскости.
-    const p = (rr, t) => ({
-      x: station + t * sn,
+    const p = (rr, t, dx = 0) => ({
+      x: station + dx + t * sn,
       y: rr * s + t * cs * tc,
       z: rr * c + t * cs * ts,
     });
 
-    const a0 = p(r, -halfW), a1 = p(r, halfW);
-    const b0 = p(r + span, -halfW), b1 = p(r + span, halfW);
+    const frameColour = f.manual ? [90, 124, 178] : [96, 102, 112];
+    const vaneColour = f.manual ? [76, 104, 152] : [76, 82, 92];
+    const pushQuad = (q, col) => faces.push({ p: q.map(toWorld), c: col, twoSided: true });
 
-    const colour = f.manual ? [90, 120, 170] : [96, 100, 108];
-    faces.push({ p: [a0, a1, b1, b0].map(toWorld), c: colour });
-    faces.push({ p: [b0, b1, a1, a0].map(toWorld), c: colour }); // видна с обеих сторон
+    // Наружная коробчатая рама решётчатого руля (сквозной просвет ячеек).
+    pushQuad([p(r, -halfW), p(r, halfW), p(r + frameRim, halfW), p(r + frameRim, -halfW)], frameColour);
+    pushQuad([p(r + span - frameRim, -halfW), p(r + span - frameRim, halfW), p(r + span, halfW), p(r + span, -halfW)], frameColour);
+    pushQuad([p(r + frameRim, -halfW), p(r + frameRim, -halfW + frameRim), p(r + span - frameRim, -halfW + frameRim), p(r + span - frameRim, -halfW)], frameColour);
+    pushQuad([p(r + frameRim, halfW - frameRim), p(r + frameRim, halfW), p(r + span - frameRim, halfW), p(r + span - frameRim, halfW - frameRim)], frameColour);
+
+    // Внутренние сотовые перегородки решётки (продольные и поперечные).
+    for (const frac of [0.28, 0.52, 0.76]) {
+      const rr = r + span * frac;
+      pushQuad([p(rr - vaneHalf, -halfW + frameRim), p(rr - vaneHalf, halfW - frameRim),
+        p(rr + vaneHalf, halfW - frameRim), p(rr + vaneHalf, -halfW + frameRim)], vaneColour);
+    }
+    for (const tFrac of [-0.5, 0, 0.5]) {
+      const tt = halfW * tFrac;
+      pushQuad([p(r + frameRim, tt - vaneHalf, -0.14), p(r + span - frameRim, tt - vaneHalf, -0.14),
+        p(r + span - frameRim, tt + vaneHalf, 0.14), p(r + frameRim, tt + vaneHalf, 0.14)], vaneColour);
+    }
+
+    // Силовые подкрыльевые цапфы захвата (только под парой 0°/180°, ложатся
+    // прямо на верхние полки сведённых балок Mechazilla).
+    if (i === 0 || i === 2) {
+      const lugOut = r + 2.3;
+      const hw = 0.42, hh = 0.48;
+      const lp = (rr, tt, dx) => ({
+        x: lugStation + dx,
+        y: rr * s + tt * tc,
+        z: rr * c + tt * ts,
+      });
+      const lugCol = [164, 152, 114];
+      pushQuad([lp(r - 0.1, -hw, hh), lp(r - 0.1, hw, hh), lp(lugOut, hw, hh * 0.65), lp(lugOut, -hw, hh * 0.65)], lugCol);
+      pushQuad([lp(r - 0.1, -hw, -hh), lp(lugOut, -hw, -hh * 0.45), lp(lugOut, hw, -hh * 0.45), lp(r - 0.1, hw, -hh)], lugCol);
+      pushQuad([lp(r - 0.1, hw, -hh), lp(lugOut, hw, -hh * 0.45), lp(lugOut, hw, hh * 0.65), lp(r - 0.1, hw, hh)], lugCol);
+      pushQuad([lp(r - 0.1, -hw, hh), lp(lugOut, -hw, hh * 0.65), lp(lugOut, -hw, -hh * 0.45), lp(r - 0.1, -hw, -hh)], lugCol);
+    }
   });
 }
 
@@ -1077,12 +1161,31 @@ function engineFaces(faces, toWorld, xBase, stage, t) {
     const rr = e.exitRadius;
     const cx = e.x, cy = e.y;
     const seg = 8;
+    const data = byID.get(e.id);
+
+    // Реальный наклон подвеса камеры TVC (gimbalPitch/gimbalYaw, град) по той
+    // же формуле engineDirectionBody, что и в физике: тяга направлена по
+    // (cp·cy, -sy, sp), а ось сопла и реактивная струя — строго противоположно.
+    const gp = ((data && data.gimbalPitch) || 0) * Math.PI / 180;
+    const gy = ((data && data.gimbalYaw) || 0) * Math.PI / 180;
+    const cp = Math.cos(gp), sp = Math.sin(gp);
+    const cyaw = Math.cos(gy), syaw = Math.sin(gy);
+    const ex = vUnit(v3(-cp * cyaw, syaw, -sp));
+    let u1 = vCross(ex, v3(0, 1, 0));
+    if (vLen(u1) < 1e-6) u1 = vCross(ex, v3(0, 0, 1));
+    u1 = vUnit(u1);
+    const u2 = vCross(ex, u1);
+
+    const bellLen = rr * 1.6;
+    const pivot = v3(xBase + bellLen, cx, cy);
+    const mouthCenter = vAdd(pivot, vMul(ex, bellLen));
 
     const mouth = [], throat = [];
     for (let i = 0; i < seg; i++) {
       const a = (i / seg) * Math.PI * 2;
-      mouth.push({ x: xBase, y: cx + rr * Math.sin(a), z: cy + rr * Math.cos(a) });
-      throat.push({ x: xBase + rr * 1.6, y: cx + rr * 0.35 * Math.sin(a), z: cy + rr * 0.35 * Math.cos(a) });
+      const radial = vAdd(vMul(u1, Math.cos(a)), vMul(u2, Math.sin(a)));
+      mouth.push(vAdd(mouthCenter, vMul(radial, rr)));
+      throat.push(vAdd(pivot, vMul(radial, rr * 0.35)));
     }
     for (let i = 0; i < seg; i++) {
       const j = (i + 1) % seg;
@@ -1092,16 +1195,11 @@ function engineFaces(faces, toWorld, xBase, stage, t) {
       });
     }
 
-    const data = byID.get(e.id);
     if (!data || !data.running || !(data.thrust > 0)) return;
 
-    // Длина и яркость факела — от доли паспортной тяги, которую реально
-    // выдаёт именно этот двигатель, а не от общей уставки на ступень:
-    // форсированный на компенсации отказа собрат честно горит длиннее
-    // соседей, а не одинаково со всеми остальными.
     const ratio = data.maxThrust > 0 ? data.thrust / data.maxThrust : 0;
     const len = rr * (6 + 26 * ratio);
-    const tip = { x: xBase - len, y: cx, z: cy };
+    const tip = vAdd(mouthCenter, vMul(ex, len));
     for (let i = 0; i < seg; i++) {
       const j = (i + 1) % seg;
       faces.push({
@@ -1327,7 +1425,11 @@ function plasmaFaces(faces, toWorld, t, r, total) {
 const EARTH_RADIUS = 6371000;
 
 function planetFaces(faces, t) {
-  const alt = Math.max(t.altitude || 0, 0.5);
+  // Вблизи стартовой башни уровень грунта лежит ниже нулевой отметки стола на
+  // высоту OLM (tableHeight), чтобы ни тумба стола, ни основание фермы не
+  // тонули под поверхностью планеты и совпадали с сеткой drawGroundGrid.
+  const drop = towerBase(t) ? (S3.tower.tableHeight || 0) : 0;
+  const alt = Math.max((t.altitude || 0) + drop, 0.5);
   const R = EARTH_RADIUS;
 
   // Центр планеты в местном горизонте: точно под кораблём.
@@ -1825,7 +1927,7 @@ function catchLines(c) {
   } else if (c.catchCrossed) {
     out.push(`ПРОМАХ ЗАХВАТА: ${num(c.catchMissHorizontal, 0)} м`);
   } else {
-    out.push(`подход к зоне: ${num(c.catchMissHorizontal, 0)} м`);
+    out.push(`ближайший подход ${num(c.catchMissHorizontal, 0)} м по горизонтали`);
   }
   out.push(`вдоль ${num(c.catchMissX, 0)} · поперёк ${num(c.catchMissY, 0)} · верт ${num(c.catchMissZ, 0)} м`);
   if (Number.isFinite(c.armAcross)) out.push(`сопровождение рук ${num(c.armAcross, 1)} м`);
@@ -1837,7 +1939,8 @@ function catchLines(c) {
     out.push(`продольный ${num(c.catchMissDownrange, 0)} · боковой ${num(c.catchMissCrossrange, 0)} м`);
   }
   if (Number.isFinite(c.catchVerticalVelocity)) {
-    out.push(`в зоне: Vверт ${num(c.catchVerticalVelocity, 1)} · Vгор ${num(c.catchHorizontalVelocity, 1)} м/с`);
+    const sample = c.catchCrossed ? 'в плоскости захвата' : 'при ближайшем подходе';
+    out.push(`${sample} · Vверт ${num(c.catchVerticalVelocity, 1)} · Vгор ${num(c.catchHorizontalVelocity, 1)} м/с`);
     out.push(`наклон ${num(c.catchTilt, 1)}° · вращение ${num(c.catchAngularRate, 1)}°/с`);
   }
   return out;
@@ -1954,12 +2057,9 @@ function drawArrows(ctx, cam, t) {
    -------------------------------------------------------------------------- */
 
 function collectTrack(t) {
-  // Новый прогон — новый след, камера снова не развёрнута вдоль рук, и
-  // геометрия башни перечитывается: между прогонами оператор мог сменить
-  // носитель, а высота захвата считается от длины ступени.
-  if (t.time < S3.lastTime) { S3.track = []; leaveCatchCamera(); loadTower(); }
-  S3.lastTime = t.time;
-
+  // Сброс следа/башни на новый прогон — в resetClock(), по сырому времени
+  // из вебсокета (pushFrame), а не здесь: t ниже — уже сглаженные часы
+  // рендера, на них "перезапуск" не определить надёжно (см. resetClock).
   const last = S3.track[S3.track.length - 1];
   if (!last || Math.abs(last.lat - t.lat) > 0.02 || Math.abs(last.lon - t.lon) > 0.02) {
     S3.track.push({ lat: t.lat, lon: t.lon });

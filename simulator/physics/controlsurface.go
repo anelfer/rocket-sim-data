@@ -168,6 +168,23 @@ func (s ControlSurface) Torque(deflection float64, airBody Vec3,
 	return torque
 }
 
+var latticeFinMachNodes = []float64{0, 0.70, 0.90, 1.05, 1.35, 2.00, 3.00, 4.50}
+var latticeFinCdNodes = []float64{0.55, 0.55, 0.80, 1.25, 1.20, 0.90, 0.78, 0.70}
+
+// LatticeFinDragCoefficient возвращает коэффициент осевого сопротивления
+// сотового решётчатого руля, отнесённый к габаритной площади рамки (Span×Chord).
+// На дозвуке сопротивление определяется трением на десятках внутренних перегородок
+// и давлением на силовой рамке; около M≈1.0–1.35 внутренние ячейки запираются
+// прямым скачком уплотнения (запирание Кантровица, Washington & Miller, AIAA),
+// после чего на сверхзвуке скачок заглатывается внутрь ячеек в систему косых
+// ударных волн и коэффициент выходит на гиперзвуковое плато.
+func LatticeFinDragCoefficient(mach float64) float64 {
+	if math.IsNaN(mach) || mach < 0 {
+		return latticeFinCdNodes[0]
+	}
+	return interpolateLinear(mach, latticeFinMachNodes, latticeFinCdNodes)
+}
+
 // sign возвращает знак числа.
 func sign(x float64) float64 {
 	if x < 0 {

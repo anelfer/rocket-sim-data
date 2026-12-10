@@ -134,7 +134,7 @@ const (
 	catchTableHeight   = 20.0
 	catchTableRadius   = 18.0
 	catchArmLength     = 45.0
-	catchArmGap        = 14.0
+	catchArmGap        = 11.4
 	catchArmThickness  = 3.0
 	catchArmWidth      = 4.0
 	catchArmReach      = 40.0
@@ -142,8 +142,8 @@ const (
 	catchArmTrackRange = 5.0
 	catchArmTrackSpeed = 2.0
 	catchArmTrackAccel = 1.0
-	catchArmOpenGap    = 30.0
-	catchArmCloseSpeed = 3.0
+	catchArmOpenGap    = 48.0
+	catchArmCloseSpeed = 8.4
 
 	// catchLugFraction — где по длине корпуса стоят цапфы: под решётчатыми
 	// рулями, у самого верха ступени.
@@ -159,7 +159,7 @@ const (
 // быстрее нескольких метров в секунду не во что.
 const (
 	catchCorridorAlong  = 6.0
-	catchCorridorAcross = 2.0
+	catchCorridorAcross = 1.15
 	catchWindowHalf     = 5.0
 	catchMaxVertical    = 3.0
 	catchMaxHorizontal  = 2.0
@@ -237,6 +237,12 @@ func (t *CatchTower) buildAxes() {
 // захвата, ровно над центром стартового стола.
 func (t CatchTower) Target() (along, across, up float64) {
 	return t.ArmReach, 0, t.CatchHeight
+}
+
+// armMouthOffset is the distance outward from the capture centre to where
+// the hull clears the ends of the arms.
+func (t CatchTower) armMouthOffset() float64 {
+	return t.ArmLength + t.TowerWidth/2 - t.ArmReach + t.BodyRadius
 }
 
 // trackedTarget переводит ограниченный ход каретки из метров дуги в точку
@@ -373,45 +379,139 @@ func (b *Booster) updateTowerArms(prev VehicleState, prevElapsed, dt float64) {
 		b.towerArmGap = b.tower.ArmOpenGap
 	}
 
-	target := 0.0
+	const bandwidth = 0.8
 	along, across, up := b.tower.decompose(b.state.Position, b.elapsed)
+	hullSectionAlong, hullSectionAcross := along, across
+	var bodyAxis physics.Vec3
+	hasBodyAxis := false
+	if q := b.attitude.Orientation; q != (physics.Quaternion{}) {
+		if fwd := q.Rotate(physics.Vec3{X: 1}); fwd.Norm() > 1e-9 {
+			bodyAxis = fwd.Unit()
+			hasBodyAxis = true
+			sMid := physics.Clamp(b.tower.ArmHeight-up, 0, b.Config.FirstStageLength)
+			midPt := b.state.Position.Add(bodyAxis.Scale(sMid))
+			hullSectionAlong, hullSectionAcross, _ = b.tower.decompose(midPt, b.elapsed)
+		}
+	}
 	groundECI := b.state.Velocity.Sub(physics.CorotatingVelocity(b.state.Position))
 	groundECEF := physics.ECIToECEF(groundECI, b.elapsed)
 	descending := groundECEF.Dot(b.tower.up) < 0
 	if descending && up >= b.tower.CatchHeight && up-b.tower.CatchHeight <= catchArmCloseAltitude {
-		b.towerArmGap = math.Max(b.tower.ArmGap,
-			b.towerArmGap-b.tower.ArmCloseSpeed*dt)
+		gap := b.tower.ArmGap
+		if b.landingPoweredPhase() && b.abortReason == landingAbortNone && !b.captureRecovery {
+			// Keep the entrance open while the hull is making the side
+			// approach, narrow to a guiding funnel while the mid-hull
+			// descends between the chopsticks, then lock to capture gap
+			// without slapping the hull before the trunnions arrive.
+			const closeHeight = 62.0
+			const lockHeight = 20.0
+			closeAcrossMargin := math.Max(12.0, 0.5*b.tower.ArmOpenGap-b.tower.BodyRadius-2.0)
+			heightAboveCatch := up - b.tower.CatchHeight
+			armAngle := 0.0
+			if b.tower.ArmReach > 0 {
+				armAngle = b.towerArmAcross / b.tower.ArmReach
+			}
+			cosA, sinA := math.Cos(armAngle), math.Sin(armAngle)
+			tangentErr := func(al, ac float64) float64 {
+				return math.Abs(ac*cosA - al*sinA)
+			}
+			hullAlong := hullSectionAlong*cosA + hullSectionAcross*sinA
+			acrossErr := tangentErr(hullSectionAlong, hullSectionAcross)
+			halfSlabZ := b.tower.ArmThickness/2 + b.tower.BodyRadius
+			if hasBodyAxis {
+				for _, dz := range []float64{-halfSlabZ, halfSlabZ} {
+					s := physics.Clamp(b.tower.ArmHeight+dz-up, 0, b.Config.FirstStageLength)
+					alNow, acNow, _ := b.tower.decompose(b.state.Position.Add(bodyAxis.Scale(s)), b.elapsed)
+					acrossErr = math.Max(acrossErr, tangentErr(alNow, acNow))
+					if prev.Position != (physics.Vec3{}) {
+						alPrev, acPrev, _ := b.tower.decompose(prev.Position.Add(bodyAxis.Scale(s)), prevElapsed)
+						acrossErr = math.Max(acrossErr, tangentErr(alPrev, acPrev))
+					}
+				}
+			}
+			acrossSpeed := math.Abs(groundECEF.Dot(b.tower.across))
+			taperGap := func(reqHalfGap float64) float64 {
+				pivotHalfGap := 0.5 * (b.tower.TowerWidth - b.tower.ArmWidth)
+				if hullAlong < b.tower.ArmReach && reqHalfGap > pivotHalfGap && b.tower.ArmReach > b.tower.TowerWidth/2 {
+					taper := physics.Clamp((hullAlong-b.tower.TowerWidth/2)/(b.tower.ArmReach-b.tower.TowerWidth/2), 0.5, 1.0)
+					reqHalfGap = pivotHalfGap + (reqHalfGap-pivotHalfGap)/taper
+				}
+				return 2.0 * reqHalfGap
+			}
+			if heightAboveCatch > closeHeight ||
+				math.Abs(hullAlong-b.tower.ArmReach) > b.tower.armMouthOffset()+6.0 ||
+				acrossErr > closeAcrossMargin {
+				gap = b.tower.ArmOpenGap
+			} else if heightAboveCatch > lockHeight {
+				funnelGap := math.Min(b.tower.ArmOpenGap, b.tower.ArmGap+4.6)
+				hullClearGap := taperGap(acrossErr + b.tower.BodyRadius + 0.9 + 0.25*acrossSpeed)
+				gap = math.Min(b.tower.ArmOpenGap, math.Max(funnelGap, hullClearGap))
+			} else {
+				clearance := (0.85 + 0.25*acrossSpeed) * physics.Clamp((heightAboveCatch-2.5)/10.0, 0, 1)
+				hullClearGap := taperGap(acrossErr + b.tower.BodyRadius + clearance)
+				gap = math.Min(b.tower.ArmOpenGap, math.Max(b.tower.ArmGap, hullClearGap))
+			}
+		}
+		closeStep := b.tower.ArmCloseSpeed * dt
+		openStep := 2.0 * closeStep
+		b.towerArmGap += physics.Clamp(gap-b.towerArmGap, -closeStep, openStep)
 	}
+	baseTarget := 0.0
+	armTarget := 0.0
 	if descending && up >= b.tower.CatchHeight && up-b.tower.CatchHeight <= catchArmTrackAltitude {
 		acrossVelocity := groundECEF.Dot(b.tower.across)
-		prevGroundECI := prev.Velocity.Sub(physics.CorotatingVelocity(prev.Position))
-		prevGroundECEF := physics.ECIToECEF(prevGroundECI, prevElapsed)
-		acrossAccel := physics.Clamp((acrossVelocity-prevGroundECEF.Dot(b.tower.across))/dt, -10, 10)
 		alongVelocity := groundECEF.Dot(b.tower.along)
-		alongAccel := physics.Clamp((alongVelocity-prevGroundECEF.Dot(b.tower.along))/dt, -10, 10)
 		descent := math.Max(-groundECEF.Dot(b.tower.up), 1)
-		timeToPlane := physics.Clamp((up-b.tower.CatchHeight)/descent, 0, 20)
-		interceptAcross := across + acrossVelocity*timeToPlane +
-			0.5*acrossAccel*timeToPlane*timeToPlane
-		interceptAlong := along + alongVelocity*timeToPlane +
-			0.5*alongAccel*timeToPlane*timeToPlane
-		angle := math.Atan2(interceptAcross, math.Max(interceptAlong, 1))
-		target = physics.Clamp(angle*b.tower.ArmReach,
+		heightAboveCatch := up - b.tower.CatchHeight
+		timeToPlane := physics.Clamp(heightAboveCatch/descent, 0, 20)
+
+		var interceptAlong, interceptAcross float64
+		if b.captureApproachActive() {
+			// The stage is closing its own lateral feedback loop. Preview
+			// only the arm servo response while tracking this approach.
+			preview := math.Min(timeToPlane, 1/bandwidth)
+			interceptAlong = along + alongVelocity*preview
+			interceptAcross = across + acrossVelocity*preview
+		} else {
+			prevGroundECI := prev.Velocity.Sub(physics.CorotatingVelocity(prev.Position))
+			prevGroundECEF := physics.ECIToECEF(prevGroundECI, prevElapsed)
+			alongAccel := physics.Clamp((alongVelocity-prevGroundECEF.Dot(b.tower.along))/dt, -10, 10)
+			acrossAccel := physics.Clamp((acrossVelocity-prevGroundECEF.Dot(b.tower.across))/dt, -10, 10)
+			interceptAlong = along + alongVelocity*timeToPlane + 0.5*alongAccel*timeToPlane*timeToPlane
+			interceptAcross = across + acrossVelocity*timeToPlane + 0.5*acrossAccel*timeToPlane*timeToPlane
+		}
+		baseAngle := math.Atan2(interceptAcross, math.Max(interceptAlong, 1))
+		baseTarget = physics.Clamp(baseAngle*b.tower.ArmReach,
 			-b.tower.ArmTrackRange, b.tower.ArmTrackRange)
+		armTarget = baseTarget
+
+		// Когда верхняя часть 72-метрового корпуса и цапфы уже входят в плоскость
+		// рук (последние 26 м снижения), наземная каретка плавно переводит слежение
+		// со среза сопел на фактическое сечение корпуса на высоте рук (ArmHeight),
+		// компенсируя кинематический вынос цапф L·sin(θ) при ветровом угле крена/тангажа.
+		if hasBodyAxis && b.landingPoweredPhase() && b.abortReason == landingAbortNone && !b.captureRecovery && heightAboveCatch <= 26.0 {
+			hullBlend := 1.0 - physics.Clamp(heightAboveCatch/26.0, 0, 1)
+			hullInterceptAlong := interceptAlong + hullBlend*(hullSectionAlong-along)
+			hullInterceptAcross := interceptAcross + hullBlend*(hullSectionAcross-across)
+			hullAngle := math.Atan2(hullInterceptAcross, math.Max(hullInterceptAlong, 1))
+			armTarget = physics.Clamp(hullAngle*b.tower.ArmReach,
+				-b.tower.ArmTrackRange, b.tower.ArmTrackRange)
+		}
 	}
 
-	const bandwidth = 0.8
-	accel := bandwidth*bandwidth*(target-b.towerArmAcross) -
-		2*bandwidth*b.towerArmVelocity
-	accel = physics.Clamp(accel, -b.tower.ArmTrackAccel, b.tower.ArmTrackAccel)
-	b.towerArmVelocity = physics.Clamp(b.towerArmVelocity+accel*dt,
-		-b.tower.ArmTrackSpeed, b.tower.ArmTrackSpeed)
-	next := b.towerArmAcross + b.towerArmVelocity*dt
-	if (target-b.towerArmAcross)*(target-next) < 0 {
-		next = target
-		b.towerArmVelocity = 0
+	stepCarriage := func(pos, vel, tgt float64) (float64, float64) {
+		acc := bandwidth*bandwidth*(tgt-pos) - 2*bandwidth*vel
+		acc = physics.Clamp(acc, -b.tower.ArmTrackAccel, b.tower.ArmTrackAccel)
+		vel = physics.Clamp(vel+acc*dt, -b.tower.ArmTrackSpeed, b.tower.ArmTrackSpeed)
+		nxt := pos + vel*dt
+		if (tgt-pos)*(tgt-nxt) < 0 {
+			nxt = tgt
+			vel = 0
+		}
+		return physics.Clamp(nxt, -b.tower.ArmTrackRange, b.tower.ArmTrackRange), vel
 	}
-	b.towerArmAcross = physics.Clamp(next, -b.tower.ArmTrackRange, b.tower.ArmTrackRange)
+	b.towerBaseArmAcross, b.towerBaseArmVelocity = stepCarriage(b.towerBaseArmAcross, b.towerBaseArmVelocity, baseTarget)
+	b.towerArmAcross, b.towerArmVelocity = stepCarriage(b.towerArmAcross, b.towerArmVelocity, armTarget)
 }
 
 // updateCatch следит за пересечением плоскости захвата.
@@ -420,12 +520,12 @@ func (b *Booster) updateTowerArms(prev VehicleState, prevElapsed, dt float64) {
 // двумя тактами и берётся линейной интерполяцией. Без неё на скорости в
 // десяток метров в секунду и такте в пятьдесят миллисекунд точка прохода
 // уезжала бы на полметра — соизмеримо с самим допуском поперёк рук.
-func (b *Booster) updateCatch(prev VehicleState, prevElapsed float64) {
+func (b *Booster) updateCatch(prev VehicleState, prevOrientation physics.Quaternion, prevElapsed float64) {
 	if b.catch.Valid && b.catch.Crossed {
 		return
 	}
 
-	wasPoint, _ := b.catchPoint(prev)
+	wasPoint, _ := b.catchPointAt(prev, prevOrientation)
 	nowPoint, _ := b.catchPoint(b.state)
 	_, _, wasUp := b.tower.decompose(wasPoint, prevElapsed)
 	_, _, nowUp := b.tower.decompose(nowPoint, b.elapsed)
@@ -473,6 +573,15 @@ func (b *Booster) updateCatch(prev VehicleState, prevElapsed float64) {
 		b.captureByTower(at)
 	} else if b.tower.armContact(b.catch) {
 		b.impactTower(at)
+	} else if b.landingPoweredPhase() {
+		// Stage 4.28 — прошла мимо допустимого объёма чисто (не поймана,
+		// но и не задела руку): дальше гнаться за along/across уже не за
+		// чем, см. BoosterCatchMissed.
+		targetAlong, targetAcross := b.tower.trackedTarget(b.catch.ArmAcross)
+		along, across := b.catch.Along-targetAlong, b.catch.Across-targetAcross
+		log.Printf("🚫 Промах мимо зоны захвата на T+%.1f с: %.1f м (вдоль %.1f, поперёк %.1f)",
+			b.elapsed, math.Hypot(along, across), along, across)
+		b.phase = BoosterCatchMissed
 	}
 }
 
@@ -480,9 +589,16 @@ func (b *Booster) updateCatch(prev VehicleState, prevElapsed float64) {
 // бустера. Скорость включает ω×r: при наклоне или вращении цапфа движется не
 // так же, как опорная точка у среза сопел.
 func (b *Booster) catchPoint(st VehicleState) (physics.Vec3, physics.Vec3) {
-	forward := b.attitude.Orientation.Rotate(physics.Vec3{X: 1}).Unit()
+	return b.catchPointAt(st, b.attitude.Orientation)
+}
+
+func (b *Booster) catchPointAt(st VehicleState, orientation physics.Quaternion) (physics.Vec3, physics.Vec3) {
+	if orientation == (physics.Quaternion{}) {
+		orientation = b.attitude.Orientation
+	}
+	forward := orientation.Rotate(physics.Vec3{X: 1}).Unit()
 	offset := forward.Scale(b.tower.LugHeight)
-	omega := b.attitude.Orientation.Rotate(b.attitude.Omega)
+	omega := orientation.Rotate(b.attitude.Omega)
 	return st.Position.Add(offset), st.Velocity.Add(omega.Cross(offset))
 }
 
@@ -603,6 +719,7 @@ func (b *Booster) captureByTower(at VehicleState) {
 		b.elapsed, math.Hypot(b.catch.Along-targetAlong, relAcross),
 		b.catch.Along-targetAlong, relAcross,
 		b.catch.Vertical, b.catch.Horizontal, b.catch.Tilt, b.catch.AngularRate)
+	b.logCatchPlaneState()
 }
 
 // impactTower terminates propulsion at the first physical contact with a
@@ -625,6 +742,7 @@ func (b *Booster) impactTower(at VehicleState) {
 		b.elapsed, math.Hypot(b.catch.Along-targetAlong, relAcross),
 		b.catch.Along-targetAlong, relAcross, b.catch.Across, targetAcross,
 		b.catch.Vertical, b.catch.Horizontal)
+	b.logCatchPlaneState()
 }
 
 // recordCatch снимает состояние в точке сравнения.
@@ -661,8 +779,27 @@ func (b *Booster) recordCatch(st VehicleState, at float64, crossed bool) {
 		Downrange:   downrange,
 		Crossrange:  crossrange,
 	}
-	p.Success = crossed && b.tower.caught(p)
+	p.Success = crossed && b.phase != BoosterCatchMissed && b.abortReason == landingAbortNone && b.tower.caught(p)
 	b.catch = p
+}
+
+// logCatchPlaneState — Stage 4.18: срез состояния относительно ПЛОСКОСТИ
+// ЗАХВАТА, а не относительно точки на земле (ту показывает checkSplashdown
+// отдельно) — реальный критерий успеха теперь не "попал ли в точку", а
+// "вошёл ли бустер в объём между руками с допустимыми x/y/vx/vy и остатком
+// топлива" (см. разбор terminal guidance). b.catch — уже накопленный
+// ближайший подход к плоскости захвата (recordCatch выше); эта функция
+// только показывает его, ничего не пересчитывая заново.
+func (b *Booster) logCatchPlaneState() {
+	if !b.catch.Valid {
+		return
+	}
+	log.Printf("📐 CATCH PLANE T+%.1f с: высота_над_рукам=%.1f м вдоль=%.1f м поперёк=%.1f м "+
+		"снижение=%.1f м/с снос=%.1f м/с наклон=%.1f° вращение=%.1f°/с топливо=%.1f т "+
+		"пройдена=%v захвачена=%v",
+		b.elapsed, b.catch.Up, b.catch.Along, b.catch.Across,
+		b.catch.Vertical, b.catch.Horizontal, b.catch.Tilt, b.catch.AngularRate,
+		b.propulsion.PropellantMass()/1000, b.catch.Crossed, b.catch.Success)
 }
 
 // caught — условие успешного захвата.

@@ -210,11 +210,16 @@ func (b *Booster) detach(elapsed float64) {
 // 70-metre airframe over those seconds is the same physical scale as the
 // booster's own TVC — not a separate fit to a desired flip time.
 func (b *Booster) hotStageFlipKick(elapsed float64) {
-	windless := orbit.NewNavState(b.state.Position, b.state.Velocity, physics.Vec3{},
+	wind := b.returnWind(b.state.Position, b.state.Altitude(), elapsed)
+	nav := orbit.NewNavState(b.state.Position, b.state.Velocity, wind,
 		b.dryMass()+b.state.FuelMass, b.propulsion.TotalThrust, cfgVacuumISP(b.Config),
 		elapsed, orbit.PhaseEntry)
-	b.logReturnState("отделение", windless)
-	natural, ok := b.boostbackNaturalDir(windless)
+	nav.DynamicPressure *= b.returnDensityFactor()
+	b.logReturnState("отделение", nav)
+	natural, ok := b.boostbackNaturalDir(nav)
+	// The flip starts from the separation state. The first flight tick
+	// has the same timestamp but steers from the onboard navigation state.
+	b.boostbackPredictionAt = math.NaN()
 	if !ok {
 		return
 	}
@@ -300,7 +305,7 @@ func (b *Booster) logBoostbackTrace(nav orbit.NavState) {
 	}
 
 	xImpactAtmo := math.NaN()
-	if miss, _, _, ok := b.boostbackHandoverErrors(nav); ok {
+	if miss, _, ok := b.boostbackHandoverErrors(nav); ok {
 		xImpactAtmo = -miss.Dot(returnDir)
 	}
 

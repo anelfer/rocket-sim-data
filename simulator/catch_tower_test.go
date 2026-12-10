@@ -114,6 +114,30 @@ func TestMovingArmsTrimLateralCatchError(t *testing.T) {
 	}
 }
 
+func TestCaptureArmTrackerDoesNotExtrapolateBrakedLateralMotion(t *testing.T) {
+	const elapsed, dt = 415.0, 0.05
+	tower := newCatchTower(testBoosterConfig(t))
+	positionECEF := tower.TargetECEF().Add(tower.up.Scale(80))
+	position := physics.ECEFToECI(positionECEF, elapsed)
+	downward := tower.up.Scale(-2)
+	ground := physics.ECEFToECI(downward, elapsed)
+	b := newTestBooster(t, position, ground.Add(physics.CorotatingVelocity(position)), elapsed)
+	b.phase = BoosterFinalDivert
+	b.captureStaging = true
+	b.towerLink = true
+
+	prevPosition := physics.ECEFToECI(positionECEF.Sub(downward.Scale(dt)), elapsed-dt)
+	prevGround := physics.ECEFToECI(downward.Sub(tower.across.Scale(0.1)), elapsed-dt)
+	b.updateTowerArms(VehicleState{
+		Position: prevPosition,
+		Velocity: prevGround.Add(physics.CorotatingVelocity(prevPosition)),
+	}, elapsed-dt, dt)
+
+	if math.Abs(b.towerArmAcross) > 1e-6 {
+		t.Fatalf("arm carriage moved %.4f m while the stage is descending centered", b.towerArmAcross)
+	}
+}
+
 func TestArmsOpenByPivotAndTrackOnTowerRadius(t *testing.T) {
 	tower := newCatchTower(vehicle.StarshipConfig())
 	closed := tower.armGeometry(1, 0, tower.ArmGap)

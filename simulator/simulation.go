@@ -760,6 +760,12 @@ func (s *Simulation) step(dt float64) {
 		navForGuidance = s.sensedNavState(nav)
 	}
 	command := s.gnc.Update(navForGuidance, dt)
+	const postMaxQPeakFraction = 0.92
+	if s.phase == orbit.PhaseFirstStage && s.Config.FirstStagePostMaxQThrottle > 0 &&
+		s.maxQ.PeakDynamicPressure >= maxQThrottleDownStart &&
+		nav.DynamicPressure < postMaxQPeakFraction*s.maxQ.PeakDynamicPressure {
+		command.Throttle = math.Min(command.Throttle, s.Config.FirstStagePostMaxQThrottle)
+	}
 	if s.inLanding() {
 		command.Throttle = s.landingThrottle
 	}

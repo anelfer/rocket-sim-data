@@ -49,8 +49,24 @@ const (
 	BoosterCoast
 
 	// BoosterLandingBurn — посадочный импульс, гашение снижения к зоне
-	// захвата между руками башни.
+	// захвата между руками башни. Боковой канал целится в центр зоны
+	// захвата (landingAimPoint) длинным ZEM/ZEV — см. landingHorizontalAccelDemand.
 	BoosterLandingBurn
+
+	// BoosterFinalDivert — короткий терминальный участок ПОСЛЕ
+	// BoosterLandingBurn: вертикаль уже под контролем, ступень уже на
+	// терминальной (трёхкамерной) группе и близко к башне. Боковой канал
+	// переключается на короткий (секунды, не десятки секунд) ZEM/ZEV
+	// строго в Along/Across плоскости захвата, а не в East/North к
+	// landingAimPoint — см. finalDivertTargetState, updateFinalDivertGate.
+	// Необратим по построению (см. updateFinalDivertGate): назад в
+	// BoosterLandingBurn фаза не возвращается.
+	BoosterFinalDivert
+
+	// BoosterCatchMissed — необратимая отмена захвата по навигации либо
+	// физический пролёт плоскости захвата. Оставшаяся тяга тормозит
+	// снижение к поверхности. Следующие исходы — приводнение или разрушение.
+	BoosterCatchMissed
 
 	// BoosterCaught — пойман башней: ступень пришла в просвет между руками
 	// с допустимыми положением, скоростью и ориентацией, руки сомкнулись.
@@ -79,6 +95,10 @@ func (p BoosterPhase) String() string {
 		return "Coast"
 	case BoosterLandingBurn:
 		return "Landing Burn"
+	case BoosterFinalDivert:
+		return "Final Divert"
+	case BoosterCatchMissed:
+		return "Catch Missed"
 	case BoosterCaught:
 		return "Caught"
 	case BoosterSplashdown:
@@ -88,6 +108,16 @@ func (p BoosterPhase) String() string {
 	default:
 		return "?"
 	}
+}
+
+// landingPoweredPhase reports whether the booster is in either powered
+// landing regime — the long ZEM/ZEV burn (BoosterLandingBurn) or the short
+// catch-plane divert that follows it (BoosterFinalDivert). Abort checks,
+// plan updates, splashdown detection and throttle/attitude target selection
+// treat both identically; only the lateral guidance law inside
+// landingHorizontalAccelDemand distinguishes them (Stage 4.23).
+func (b *Booster) landingPoweredPhase() bool {
+	return b.phase == BoosterLandingBurn || b.phase == BoosterFinalDivert
 }
 
 const (
@@ -371,11 +401,10 @@ type Booster struct {
 	// в пределах одного физического такта. Наведение, выбор группы, газ и
 	// отсечка поэтому видят одну и ту же границу состояния, а дорогой RK4
 	// прогноз не повторяется несколько раз с теми же входными данными.
-	boostbackPredictionAt       float64
-	boostbackPredictionMiss     physics.Vec3
-	boostbackPredictionVelocity physics.Vec3
-	boostbackPredictionTime     float64
-	boostbackPredictionOK       bool
+	boostbackPredictionAt   float64
+	boostbackPredictionMiss physics.Vec3
+	boostbackPredictionTime float64
+	boostbackPredictionOK   bool
 
 	// debugBoostbackTraceLastLog — throttle for logBoostbackTrace, temporary
 	// diagnostic.
@@ -439,7 +468,8 @@ type Booster struct {
 	// порядка, см. RCSMoment), а плановый тридцатисекундный отсчёт
 	// (boostbackEngineGroup) начинается отсюда — с момента, когда импульс
 	// начал приносить пользу.
-	boostbackBurnStart float64
+	boostbackBurnStart          float64
+	boostbackVerticalTrimActive bool
 
 	// boostbackStartElapsed — модельное время начала разворотного импульса,
 	// с. Разворотный импульс стартует сразу при отделении, так что
@@ -673,16 +703,147 @@ type Booster struct {
 	sensedApparentAccel physics.Vec3
 	sensedFuelMass      float64
 
-	// navPosition, navVelocity — НАВИГАЦИОННОЕ РЕШЕНИЕ: результат
-	// фильтрации показаний вместе со счислением по известному ускорению
-	// (см. updateNavigation). Именно им, а не сырым показанием,
-	// распоряжается наведение.
-	navPosition physics.Vec3
-	navVelocity physics.Vec3
+	// navPosition, navVelocity, navAccelBias — НАВИГАЦИОННОЕ РЕШЕНИЕ БИНС+Калман:
+	// инерциальное счисление с оценкой смещения нуля акселерометра и прямой
+	// моделью инерционности приёмника GNSS (navObsPosition/navObsVelocity),
+	// устраняющей динамическое запаздывание на высоких скоростях спуска, плюс
+	// бесшовное комплексирование с локальным радаром/лазером башни.
+	navPosition       physics.Vec3
+	navVelocity       physics.Vec3
+	navAccelBias      physics.Vec3
+	navObsPosition    physics.Vec3
+	navObsVelocity    physics.Vec3
+	lastGNSSPosSample physics.Vec3
+	lastGNSSVelSample physics.Vec3
+	gnssPosDt         float64
+	gnssVelDt         float64
+	gnssPosFresh      bool
+	gnssVelFresh      bool
+	towerObsFresh     bool
 
 	// navErrLastLog — throttle for logNavError (once per second), тем же
 	// приёмом, что и debugBoostbackTraceLastLog.
 	navErrLastLog float64
+
+	// terminalLateralAccelCmd — ПОЛНАЯ (до вычета вклада рулей) команда
+	// горизонтального ускорения терминального наведения посадочного
+	// импульса, East/North/Up, м/с² — см. landingHorizontalAccelDemand.
+	// Снимается там же раз за такт (все три вызывающих её места в этом
+	// такте читают одно и то же nav и потому получают одно и то же
+	// значение — перезапись идемпотентна), читается в updateAttitude для
+	// DesiredLateralForce. Вне посадочного импульса остаётся нулевым.
+	terminalLateralAccelCmd physics.Vec3
+
+	// coastLateralAccelCmd — Stage 4.17: команда горизонтального ускорения
+	// рулям на ПАССИВНОМ участке (см. updateCoastLateralGuidance), East/
+	// North/Up, м/с². Тот же смысл и то же место в конвейере, что у
+	// terminalLateralAccelCmd, только для фазы BoosterCoast и без
+	// двигательного канала (посадочный импульс ещё не начат) — рулям
+	// отдаётся напрямую, без вычета «остатка», отдавать нечего.
+	coastLateralAccelCmd physics.Vec3
+
+	// coastAPos, coastAVel — Stage 4.19: РАЗДЕЛЬНЫЕ позиционный и скоростной
+	// члены ZEM/ZEV-закона на Coast, East/North/Up, м/с², ДО суммирования,
+	// клампа по authority и smoothstep по q. Считаются раз за такт в
+	// updateCoastLateralGuidance — тем же приёмом кеширования, что и
+	// terminalLateralAccelCmd, — и читаются в logCoastLateralApproach для
+	// диагностики: угол между ними и знак произведения с текущей скоростью
+	// отличают "рули гасят снос" от "рули гонятся за позицией, наращивая
+	// снос" — то, что скалярные |latAccelCmd|/|finAccelActual| не показывают.
+	coastAPos, coastAVel physics.Vec3
+
+	// coastPredPosErr, coastPredVelErr, coastPredTgo — прогнозная ошибка на
+	// розжиге и время до него. Те же данные использует поправка рулей.
+	coastPredPosErr, coastPredVelErr physics.Vec3
+	coastPredTgo                     float64
+	coastIgnitionForecast            coastIgnitionForecast
+
+	// coastIgnitionPredictions — Stage 4.19: история прогнозов состояния на
+	// розжиге за последние coastIgnitionValidationWindow секунд, для
+	// проверки задним числом (logIgnitionPredictorValidation) — насколько
+	// каждый более ранний прогноз разошёлся с тем, что получилось на
+	// ФАКТИЧЕСКОМ розжиге. Один снимок в секунду (throttle тот же, что у
+	// видимого лога), не каждый такт — иначе буфер распухает без пользы
+	// для чтения глазами.
+	coastIgnitionPredictions  []coastIgnitionPrediction
+	coastIgnitionRecordLastAt float64
+
+	// coastAttitudeHistory — Stage 4.20: записанная РЕАЛЬНАЯ ориентация
+	// бустера за весь пассивный участок (см. recordCoastAttitude, каждый
+	// такт), нужна только для oracle-варианта прогноза
+	// (oraclePredictCoastIntercept) — сравнения "прогноз с фиксированным
+	// углом атаки" против "тот же прогноз, но с ориентацией из уже
+	// случившегося будущего". Никогда не участвует в реальном наведении.
+	coastAttitudeHistory []coastAttitudeSample
+
+	// coastCommandedDirHistory — Stage 4.22: записанная РЕАЛЬНАЯ история
+	// b.coastCommandedDir (куда governor реально вёл опору) за весь
+	// пассивный участок, каждый такт — нужна только для command-replay
+	// диагностики (newLandingEntryCommandReplaySim): тот же 3D-plant, что
+	// у V1a (Q/ω, PD, клампинг по authority), но цель берётся из этой
+	// РЕАЛЬНОЙ истории, а не из самодельного (и, как показал прогон,
+	// нестабильного) missVec/tRemaining закона V1a — изолирует физику
+	// растения от policy. Никогда не участвует в реальном наведении.
+	coastCommandedDirHistory []coastDirSample
+
+	// terminalLogLastAt — throttle for logTerminalGuidance (once per
+	// second), тем же приёмом, что и debugBoostbackTraceLastLog.
+	terminalLogLastAt float64
+
+	// coastLogLastAt — throttle for logCoastLateralApproach (once per
+	// second), тем же приёмом.
+	coastLogLastAt float64
+
+	// finalDivertLogLastAt — throttle for logFinalDivertGuidance (once per
+	// second), тем же приёмом.
+	finalDivertLogLastAt float64
+
+	// finalDivertPosErr, finalDivertVelErr, finalDivertTgoUsed — ТЕ ЖЕ
+	// x/vh/tgo, что landingHorizontalAccelDemand только что подставил в
+	// ZEM/ZEV (Stage 4.24). finalDivertAPos/AVel/ARaw — позиционный и
+	// скоростной члены закона ДО клипа по horizontalAccel и их сумма;
+	// finalDivertAAfterClamp — команда ПОСЛЕ клипа (то, что уходит рулям
+	// целиком, см. terminalLateralAccelCmd); finalDivertEngineCommand —
+	// то, что функция в итоге вернула двигателю (после вычета рулей и
+	// fuel-aware cap). Кэш, а не пересчёт в логе: подозрение было именно в
+	// том, что лог и реальный контроллер могли разойтись — здесь это
+	// структурно исключено, лог читает то же значение, что уже ушло в
+	// команду.
+	finalDivertPosErr, finalDivertVelErr              physics.Vec3
+	finalDivertAPos, finalDivertAVel, finalDivertARaw physics.Vec3
+	finalDivertAAfterClamp, finalDivertEngineCommand  physics.Vec3
+	finalDivertTgoUsed                                float64
+
+	// finalDivertPrevPosErr/PrevAt — предыдущий такт logFinalDivertGuidance
+	// (не каждый физический такт: лог троттлится до 1 Гц, см.
+	// finalDivertLogLastAt) — числовая dPosErr/dt для инварианта
+	// dPosErr/dt≈velErr в системе координат башни (почти неподвижной за
+	// эти секунды).
+	finalDivertPrevPosErr physics.Vec3
+	finalDivertPrevAt     float64
+
+	// lateralAccelRaw/lateralAccelAvailable — Stage 4.25: общие для ОБЕИХ
+	// фаз (BoosterLandingBurn и BoosterFinalDivert), в отличие от
+	// finalDivert*-полей выше. lateralAccelRaw — ZEM/ZEV ДО какого-либо
+	// клипа (aPosTerm+aVelTerm); lateralAccelAvailable — потолок ПОСЛЕ
+	// vertical priority/tilt limit (horizontalAccel в
+	// landingHorizontalAccelDemand), то же значение, что реально клипует
+	// команду. Разница между |lateralAccelRaw| и lateralAccelAvailable
+	// напрямую отвечает на вопрос «закон хочет мало, или вертикаль душит
+	// закон, который хочет много» — см. обсуждение FinalDivert Stage 4.25.
+	lateralAccelRaw       physics.Vec3
+	lateralAccelAvailable float64
+
+	// ignitionAltLogLastAt — throttle for logIgnitionAltitudeDiagnostic
+	// (Stage 4.26), тем же приёмом, что и остальные *LogLastAt.
+	ignitionAltLogLastAt float64
+
+	// lateralPosErr/lateralVelErr — Stage 4.27: x/vh, которые
+	// landingHorizontalAccelDemand реально подставил в ZEM/ZEV на этом
+	// такте (approachPoint для BoosterLandingBurn, плоскость захвата для
+	// BoosterFinalDivert) — logTerminalGuidance читает их вместо повторного
+	// вычисления landingHorizontalPositionError/landingHorizontalVelocity.
+	lateralPosErr, lateralVelErr physics.Vec3
 
 	// apparentAccel — кажущееся ускорение предыдущего такта (все силы,
 	// кроме тяготения, делённые на массу; оси ECI). Это в точности то, что
@@ -759,9 +920,11 @@ type Booster struct {
 	// of the centre of the chopstick gap in tower coordinates. The ground
 	// system tracks the descending vehicle within explicit travel, speed and
 	// acceleration limits; the booster still aims at the nominal centre.
-	towerArmAcross   float64
-	towerArmVelocity float64
-	towerArmGap      float64
+	towerArmAcross       float64
+	towerArmVelocity     float64
+	towerBaseArmAcross   float64
+	towerBaseArmVelocity float64
+	towerArmGap          float64
 
 	// frozenElapsed — модельное время, на котором состояние ступени перестало
 	// интегрироваться (приводнение или разрушение). NaN, пока она летит.
@@ -787,6 +950,31 @@ type Booster struct {
 	// gfold — состояние контура наведения посадочного импульса
 	// (см. booster_gfold.go).
 	gfold gfoldGuidance
+
+	// One post-group-selection thrust request is shared by the attitude and
+	// throttle loops. Group selection itself uses the same guidance source,
+	// then this request is rebuilt if the group changed on that tick.
+	landingActuatorCommand       physics.Vec3
+	landingActuatorReady         bool
+	landingActuatorSaturated     bool
+	landingActuatorMarginLimited bool
+	landingActuatorMargin        float64
+	captureStaging               bool
+	captureStartedAt             float64
+	captureEntryHeight           float64
+	captureEntryAlong            float64
+	captureRecovery              bool
+	captureRecoveryAligned       bool
+	capturePairSelected          bool
+	missedCaptureOverflight      bool
+	landingGuidanceSource        string
+	landingFallbackReason        string
+	// The valve setting is not a thrust fraction. Learn the settled thrust
+	// at the certified throttle floor during boostback, before the landing
+	// optimiser needs its lower bound.
+	lowThrottleThrustFraction float64
+	lowThrottleEngineCount    int
+	lowThrottleDwell          float64
 
 	// sensorRng — отдельный поток шума измерительных каналов, разведённый
 	// от потока корабля тем же приёмом (splitMix64), что и sensorRng самой
@@ -1013,52 +1201,16 @@ func (b *Booster) buildLandingGroupIndices() [][]int {
 
 // Hard upper bound for an off-nominal return. Nominal shutdown is commanded by
 // the closed-loop impact prediction before this timer expires.
-const boostbackTotalDuration = 60.0
+const (
+	boostbackTotalDuration = 90.0
+	boostbackApogeeHorizon = 55.0
+)
 
 // Контракт передачи управления от разворотного импульса пассивному участку.
 //
-// boostbackShutdownTail — сколько секунд камеры продолжают давать тягу
-// после команды на выключение. Величина не выдумана: замерена по самой
-// модели на отсечке (19.13 → 12.68 → 4.26 → 0 МН за три такта).
-//
-// boostbackDecisionLag — задержка между тем, как условие выполнилось, и
-// тем, как команда дошла до камер (проверка фазы идёт раз за такт, и
-// решение принимается по состоянию предыдущего).
-//
-// boostbackTrimMargin — во сколько раз остаточная коррекция должна стать
-// меньше «кванта» текущей группы, чтобы перейти на меньшую. Три: меньше
-// значит дёргать группу на шуме прогноза, больше — заканчивать манёвр на
-// заведомо грубой группе.
-const (
-	boostbackShutdownTail = 0.3
-	boostbackDecisionLag  = 0.1
-	boostbackTrimMargin   = 3.0
-)
-
-// boostbackCutoffDeltaV — Δv, которую камеры ещё выдадут после того, как
-// условие отсечки выполнилось: за время решения и за хвост выключения, м/с.
-func (b *Booster) boostbackCutoffDeltaV(nav orbit.NavState) float64 {
-	// Масса для НАВЕДЕНИЯ — по бортовой оценке остатка (sensedFuelMass), а
-	// не по истинной массе в баках: реальный борт судит о своей массе по
-	// прибору, а не по факту (см. booster_sensing.go, fuelSensor). Тот же
-	// переход — во всех функциях этого файла, читающих массу для расчёта
-	// требуемой/располагаемой тяги, момента или дельты скорости. Истинная
-	// масса остаётся истинной только там, где считается сама физика
-	// (RK4-интегратор, propulsion — расход топлива, ускорение корпуса).
-	mass := b.dryMass() + b.sensedFuelMass
-	if mass <= 0 {
-		return 0
-	}
-	thrust := b.propulsion.TotalThrust
-	if thrust <= 0 {
-		// Камеры ещё не вышли на режим: считать по располагаемой тяге
-		// текущей группы на минимальном газе — она и будет выдана.
-		perEngine := vehicle.ThrustAtAltitude(b.Config.FirstStage,
-			physics.Atmosphere(nav.Altitude).Pressure)
-		thrust = perEngine * float64(b.propulsion.Commissioned) * b.minThrottle()
-	}
-	return thrust * (boostbackDecisionLag + boostbackShutdownTail) / mass
-}
+// boostbackShutdownTail is the observed chamber rundown duration after
+// the shutdown command. Guidance models the decay over that interval.
+const boostbackShutdownTail = 0.3
 
 var boostbackEngineSequence = []int{
 	boosterBoostbackFull,
@@ -1105,7 +1257,7 @@ func (b *Booster) updateBoostbackEngineGroup(nav orbit.NavState, dt float64) {
 	case boosterBoostbackFull:
 		minimumGroupTime = 5.0
 	case boosterBoostbackCore:
-		minimumGroupTime = 8.0
+		minimumGroupTime = 4.0
 	}
 	if b.elapsed-b.boostbackGroupStartedAt < minimumGroupTime {
 		b.boostbackGroupDwell = 0
@@ -1138,7 +1290,7 @@ func (b *Booster) updateBoostbackEngineGroup(nav orbit.NavState, dt float64) {
 	}
 }
 
-// landingEngineSequence — штатная последовательность групп посадочного
+// landingEngineSequence — основная последовательность групп посадочного
 // импульса, каждая элемент строго меньше предыдущего. Переход по ней
 // НЕОБРАТИМ — см. updateLandingEngineGroup.
 //
@@ -1303,7 +1455,16 @@ func (b *Booster) landingRequiredThrust(nav orbit.NavState) float64 {
 	}
 
 	descent := -nav.RadialVelocity
+	if b.phase == BoosterCatchMissed {
+		if nav.Altitude <= 0 {
+			return 0
+		}
+		return b.missedCaptureVerticalAccel(nav, descent, g-drag) * mass
+	}
 	catchAlt := b.catchAltitude(nav.Altitude)
+	if b.captureApproachActive() && catchAlt > 0 {
+		return b.captureVerticalAccel(nav, catchAlt, descent, g-drag) * mass
+	}
 
 	// Ниже плоскости захвата делать уже нечего: либо поймали, либо нет.
 	if catchAlt <= 0 {
@@ -1358,7 +1519,17 @@ func (b *Booster) landingRequiredThrust(nav orbit.NavState) float64 {
 	// стремится к нулю, а сделать за оставшиеся метры всё равно нечего.
 	effectiveAlt := catchAlt - descent*landingVerticalResponseLead
 	alt := math.Max(effectiveAlt, landingTerminalAltitude)
-	need := (descent*descent - landingTouchdownSpeed*landingTouchdownSpeed) / (2 * alt)
+	targetSpeed := landingTouchdownSpeed
+	if b.abortReason == landingAbortNone && !b.captureStaging && catchAlt > captureBrakingHeight+4.0 {
+		gateAlt := math.Max(catchAlt-captureBrakingHeight-descent*landingVerticalResponseLead, 8.0)
+		alt = gateAlt
+		targetSpeed = captureHandoverDescentSpeed
+		if descent <= targetSpeed {
+			want := math.Max(g-drag-(targetSpeed-descent)/throttleFilterTime, 0)
+			return want * mass
+		}
+	}
+	need := (descent*descent - targetSpeed*targetSpeed) / (2 * alt)
 
 	// Сопротивление в ПЛАН торможения не закладывается — оно остаётся
 	// запасом.
@@ -1468,12 +1639,19 @@ func landingHorizontalVelocity(nav orbit.NavState) physics.Vec3 {
 // не главный источник ошибки, но принцип тот же, что и у Boostback,
 // нарушать который не нужно только потому, что здесь дистанции меньше.
 func (b *Booster) landingHorizontalPositionError(nav orbit.NavState) physics.Vec3 {
+	return b.landingHorizontalPositionErrorAt(nav, b.elapsed)
+}
+
+func (b *Booster) landingHorizontalPositionErrorAt(nav orbit.NavState, elapsed float64) physics.Vec3 {
+	if nav.Position == (physics.Vec3{}) {
+		return physics.Vec3{}
+	}
 	targetECEF := physics.GeodeticToECEF(b.landingAimPoint())
 	// Положение — то, которое показывает навигация (nav.Position), а не
 	// истинное: этой величиной распоряжается наведение. Единственное
 	// исключение — телеметрия приводнения, она строится по истине явно
 	// (см. checkSplashdown).
-	currentECEF := physics.ECIToECEF(nav.Position, b.elapsed)
+	currentECEF := physics.ECIToECEF(nav.Position, elapsed)
 	localAtCurrent := physics.NewLocalFrame(currentECEF)
 	e, n, _ := localAtCurrent.Decompose(currentECEF.Sub(targetECEF))
 	// e,n — скалярные величины (проекции на East/North в ТОЙ ЖЕ точке) —
@@ -1483,37 +1661,1118 @@ func (b *Booster) landingHorizontalPositionError(nav orbit.NavState) physics.Vec
 	return nav.Frame.East.Scale(e).Add(nav.Frame.North.Scale(n))
 }
 
-// landingHorizontalAccelDemand closes a critically damped second-order loop
-// around tower-relative position and velocity. A fixed closed-loop pole avoids
-// singular gains in the final metres; the physical thrust, attitude authority
-// and upright-at-catch envelopes clip the command below.
-func (b *Booster) landingHorizontalAccelDemand(nav orbit.NavState) physics.Vec3 {
-	vh := landingHorizontalVelocity(nav)
-	x := b.landingHorizontalPositionError(nav)
+// terminalZEMGain, terminalZEVGain — коэффициенты закона нулевого промаха/
+// нулевой скорости (ZEM/ZEV) терминального наведения: aCmd = -k1·x/tgo² -
+// k2·v/tgo. В отличие от прежнего критически демпфированного звена
+// постоянной полосы (ω=0.45 фикс.), усиление растёт САМО по мере убывания
+// tgo — контур не полагается на то, что tgo успеет замениться на что-то
+// другое к последним метрам, он и есть эта смена. Пара (6,4) — классические
+// коэффициенты ZEM/ZEV (приводят и промах, и остаточную скорость к нулю
+// РОВНО к tgo=0, не раньше и не позже); не подобраны заново под этот
+// носитель.
+const (
+	terminalZEMGain = 6.0
+	terminalZEVGain = 4.0
+)
 
-	mass := b.dryMass() + b.sensedFuelMass
+// landingThrustEnvelope возвращает массу и вертикальный/суммарный предел
+// ускорения ТЕКУЩЕЙ группы камер — общий расчёт для
+// landingHorizontalAccelDemand (сколько бокового ускорения остаётся после
+// вертикального приоритета) и updateFinalDivertGate (тот же запас нужен,
+// чтобы решить, пора ли открывать боковой канал FinalDivert).
+func (b *Booster) landingThrustEnvelope(nav orbit.NavState) (mass, maxThrustAccel, verticalAccel float64) {
+	mass = b.dryMass() + b.sensedFuelMass
 	perEngine := vehicle.ThrustAtAltitude(b.Config.FirstStage,
 		physics.Atmosphere(nav.Altitude).Pressure)
-	maxThrustAccel := perEngine * float64(b.propulsion.Commissioned) / mass
-	verticalAccel := b.landingRequiredThrust(nav) / mass
+	maxThrustAccel = perEngine * float64(b.propulsion.Commissioned) / mass
+	verticalAccel = b.landingRequiredThrust(nav) / mass
+	return mass, maxThrustAccel, verticalAccel
+}
+
+// landingHorizontalAccelDemand closes a ZEM/ZEV terminal law around
+// tower-relative position and velocity (terminalZEMGain/terminalZEVGain
+// above). The physical thrust, attitude authority and upright-at-catch
+// envelopes clip the FULL command below — that full command is also cached
+// (terminalLateralAccelCmd) as the target grid fins get in updateAttitude:
+// fins are handed the whole thing and solve for whatever share their real
+// authority allows (AllocateForceTorque), and what they do NOT deliver,
+// measured off last tick's actual Surfaces.Force rather than guessed by
+// altitude, is what this function returns for the engine tilt channel to
+// close. See terminalFinAccelAchieved for the measurement.
+func (b *Booster) landingHorizontalAccelDemand(nav orbit.NavState) physics.Vec3 {
+	// BoosterCatchMissed (Stage 4.28) — плоскость захвата уже пройдена мимо
+	// допустимого объёма: гнаться за along/across больше не за чем, и
+	// пытаться всё равно значит воспроизводить ту самую зомби-картину
+	// (vertAccelReq=0, available=19, achievable=0, tilt=180°), которую и
+	// завели этот phase, чтобы прекратить. Ранний return, до всего
+	// остального в этой функции — вертикаль работает отдельно
+	// (throttleCommand/updateLandingEngineGroup, не через эту функцию).
+	if b.phase == BoosterCatchMissed {
+		b.terminalLateralAccelCmd = physics.Vec3{}
+		return physics.Vec3{}
+	}
+	if nav.Position == (physics.Vec3{}) {
+		vh := landingHorizontalVelocity(nav)
+		if vh.Norm() < 1e-6 {
+			return physics.Vec3{}
+		}
+		return vh.Scale(-1 / b.landingStoppingTime(nav))
+	}
+
+	// Вертикальный бюджет НЕ зависит от цели (x/vh/tgo ниже) — считается
+	// один раз и используется и для клипа команды, и (Stage 4.27) для
+	// размера approach-корректировки самой цели BoosterLandingBurn.
+	mass, maxThrustAccel, verticalAccel := b.landingThrustEnvelope(nav)
 	horizontalAccel := math.Sqrt(math.Max(maxThrustAccel*maxThrustAccel-verticalAccel*verticalAccel, 0))
 
 	tiltLimit := math.Min(landingPoweredMaxTilt,
-		math.Min(b.catchTiltLimit(nav), landingUprightTiltLimit(nav.Altitude)))
+		math.Min(b.catchTiltLimit(nav), landingUprightTiltLimit(b.catchAltitude(nav.Altitude))))
+	if b.abortReason == landingAbortNone && b.catchAltitude(nav.Altitude) < 135.0 {
+		tiltLimit = math.Min(tiltLimit, 16.0*physics.DegToRad)
+	}
 	if verticalAccel > 0 {
 		horizontalAccel = math.Min(horizontalAccel, verticalAccel*math.Tan(tiltLimit))
 	}
+
+	// BoosterFinalDivert (Stage 4.23) целится в саму плоскость захвата
+	// (Along/Across, короткий фиксированный tgo). BoosterLandingBurn
+	// (Stage 4.27) целится не в неё, а в approachPoint ПЕРЕД башней —
+	// см. landingBurnApproachTargetState: первые ~10-15 с после розжига
+	// бокового authority физически нет (latAccelRaw/latAccelAvailable,
+	// Stage 4.25), и цель в самих руках означает пройти её насквозь на
+	// инерции прежде, чем появится чем тормозить. horizontalAccel уже
+	// посчитан выше (не зависит от цели) — передаётся как РЕАЛЬНО
+	// доступное на ЭТОМ такте боковое ускорение, без лага на такт.
+	var vh, x physics.Vec3
+	var tgo float64
+	switch {
+	case nav.Position == (physics.Vec3{}):
+		vh = landingHorizontalVelocity(nav)
+		tgo = b.landingStoppingTime(nav)
+	case b.phase == BoosterFinalDivert:
+		x, vh = b.finalDivertTranslationalTargetState(nav)
+		tgo = finalDivertTgo
+	case b.phase == BoosterLandingBurn:
+		x, vh = b.landingBurnApproachTargetState(nav, horizontalAccel)
+		tgo = b.landingApproachTimeToGo(nav)
+	default:
+		vh = landingHorizontalVelocity(nav)
+		x = b.landingHorizontalPositionError(nav)
+		tgo = b.landingStoppingTime(nav)
+	}
+
+	// Stage 4.25 — сырая (нежатая) команда и потолок кэшируются ДО early
+	// return по horizontalAccel<=0: именно эти такты (вертикаль уже
+	// забрала всю тягу) и были под подозрением — "ZEM/ZEV хочет мало, или
+	// его душит вертикаль" нельзя различить, если в такие такты raw вообще
+	// не считается. logTerminalGuidance/logFinalDivertGuidance читают эти
+	// поля, а не пересчитывают — тот же приём, что и finalDivert*-кэш
+	// (Stage 4.24), теперь общий для обеих фаз.
+	aPosTerm := x.Scale(-terminalZEMGain / (tgo * tgo))
+	aVelTerm := vh.Scale(-terminalZEVGain / tgo)
+	command := aPosTerm.Add(aVelTerm)
+	b.lateralAccelRaw = command
+	b.lateralAccelAvailable = horizontalAccel
+	// Stage 4.27 — x/vh кэшируются тоже: с approachPoint в BoosterLandingBurn
+	// они больше не равны landingHorizontalPositionError/landingHorizontalVelocity
+	// (East/North к landingAimPoint), и logTerminalGuidance должен показывать
+	// ошибку ДО ТОЙ цели, которую реально использует закон, а не пересчитывать
+	// расстояние до башни отдельно.
+	b.lateralPosErr, b.lateralVelErr = x, vh
+	if b.phase == BoosterFinalDivert {
+		b.finalDivertPosErr, b.finalDivertVelErr = x, vh
+		b.finalDivertTgoUsed = tgo
+		b.finalDivertAPos, b.finalDivertAVel, b.finalDivertARaw = aPosTerm, aVelTerm, command
+	}
+
+	// The fins have an aerodynamic force budget independent of the engine
+	// group's vertical thrust reserve. Keep their target alive even when the
+	// engines cannot tilt at all. The force/torque allocator will enforce the
+	// actual fin authority while preserving attitude control.
+	finCommand := command
+	finCeiling := b.terminalFinMaxLatAccelEstimate(nav)
+	if n := finCommand.Norm(); n > finCeiling && n > 0 {
+		finCommand = finCommand.Scale(finCeiling / n)
+	}
+	b.terminalLateralAccelCmd = finCommand
+
 	if horizontalAccel <= 0 {
+		if b.phase == BoosterFinalDivert {
+			b.finalDivertAAfterClamp = physics.Vec3{}
+			b.finalDivertEngineCommand = physics.Vec3{}
+		}
 		return physics.Vec3{}
 	}
 
-	const omega = 0.45
-	command := x.Scale(-omega * omega).Add(vh.Scale(-2 * omega))
-
-	if n := command.Norm(); n > horizontalAccel {
-		command = command.Scale(horizontalAccel / n)
+	// The engine supplies the residual after the measured fin acceleration,
+	// subject to its own thrust and tilt envelope. Clipping the shared target
+	// first would silently discard aerodynamic authority whenever the engine
+	// envelope is small.
+	clampedCommand := command
+	if n := clampedCommand.Norm(); n > horizontalAccel {
+		clampedCommand = clampedCommand.Scale(horizontalAccel / n)
 	}
-	return command
+	engineCommand := command.Sub(b.terminalFinAccelAchieved(nav))
+	if n := engineCommand.Norm(); n > horizontalAccel {
+		engineCommand = engineCommand.Scale(horizontalAccel / n)
+	}
+	if b.phase == BoosterFinalDivert {
+		b.finalDivertAAfterClamp = clampedCommand
+	}
+
+	// Fuel-aware lateral cap (Stage 4.18): horizontalAccel выше уже
+	// приоритизирует вертикаль В ПРЕДЕЛАХ ЭТОГО такта (тяга сейчас), но не
+	// защищает ЗАПАС ТОПЛИВА, который вертикальному каналу ещё понадобится
+	// до самого касания. При почти пустых баках боковая коррекция способна
+	// съесть именно тот остаток, которым потом нечем будет гасить снижение
+	// перед руками — измерено: 54 м промаха при 14.2 м/с касания получены
+	// ценой того, что двигатель почти всё время посадочного импульса
+	// прогонял через себя боковую коррекцию (см. разбор terminal guidance),
+	// и вертикального запаса на сам захват не осталось.
+	//
+	// Резерв — масса топлива, которую вертикальный канал сожжёт до
+	// touchdown/catch, если больше НИКАКОЙ боковой коррекции не будет:
+	// landingRequiredThrust (Н) переведено в расход через ISP тем же
+	// уравнением Циолковского, что и весь остальной propulsion, на
+	// оставшееся время (landingStoppingTime). Запас (landingFuelReserveMargin)
+	// — то же самое соображение и тот же порядок, что у referenceAuthorityMargin
+	// в развороте: остаток на неточность прогноза, а не потолок с нуля.
+	if isp := cfgVacuumISP(b.Config); isp > 0 && mass > 0 {
+		verticalMassFlow := b.landingRequiredThrust(nav) / (isp * physics.G0)
+		verticalReserve := verticalMassFlow * tgo * landingFuelReserveMargin
+		surplus := math.Max(0, b.sensedFuelMass-verticalReserve)
+		fuelCeiling := surplus / tgo * isp * physics.G0 / mass
+		if n := engineCommand.Norm(); n > fuelCeiling {
+			engineCommand = engineCommand.Scale(fuelCeiling / n)
+		}
+	}
+
+	if b.phase == BoosterFinalDivert {
+		b.finalDivertEngineCommand = engineCommand
+	}
+
+	return engineCommand
+}
+
+// landingFuelReserveMargin — запас поверх голого прогноза расхода на
+// вертикальное торможение (Stage 4.18, см. landingHorizontalAccelDemand):
+// 10%, диагностический запас первого прохода, а не откалиброванная
+// физическая константа.
+const landingFuelReserveMargin = 1.10
+
+// -----------------------------------------------------------------------------
+// Stage 4.23 — BoosterFinalDivert: короткий терминальный боковой манёвр.
+//
+// До сих пор боковой канал посадочного импульса — один непрерывный ZEM/ZEV
+// от розжига до захвата, целящийся в landingAimPoint (центр зоны захвата)
+// с tgo=landingStoppingTime — вертикальной величиной, тем же самым интервалом
+// для x=0,vx=0 что при 2 км высоты, что при 20 м. Видео реальных catch
+// показывает другую структуру: большая часть спуска — гашение вертикали и
+// приход в общий коридор у башни, а самый последний боковой перевод —
+// короткий (секунды) и резкий, уже на трёх центральных камерах. Здесь этому
+// заводится отдельная терминальная фаза, а не более точный длинный прогноз:
+// V1a/replay (Stage 4.21-4.22) уже показали, что предсказание на 20-30 с
+// вперёд остаётся нестабильным, а на горизонте 5-8 с — почти сходится с
+// oracle. FinalDivert работает ровно в этом, уже подтверждённом, горизонте.
+//
+// Вертикальный канал (throttle, engine group, landingRequiredThrust) не
+// меняется вообще — см. landingPoweredPhase и её вызовы. Меняется только
+// цель бокового ZEM/ZEV внутри landingHorizontalAccelDemand: Along/Across к
+// плоскости захвата и короткий фиксированный tgo.
+// -----------------------------------------------------------------------------
+
+const (
+	finalDivertTgo = 5.0 // с
+
+	// finalDivertApproachDistanceMax, finalDivertApproachSpeedMax — Stage
+	// 4.29: гейт больше не мерит расстояние до САМОЙ плоскости захвата
+	// (посадочный импульс до FinalDivert туда и не целится, см.
+	// landingBurnApproachTargetState) — мерит расстояние до approachPoint.
+	// Иначе с approach-point стратегией BoosterLandingBurn: closeEnough к
+	// catch point почти никогда не выполнялся бы — закон намеренно
+	// останавливается В СТОРОНЕ от неё, на dStage.
+	finalDivertApproachDistanceMax = 40.0 // м
+	finalDivertApproachSpeedMax    = 20.0 // м/с
+
+	// finalDivertMinTimeToCatch/MaxTimeToCatch — окно по оценке времени до
+	// плоскости захвата (timeToCatchPlaneEstimate): не раньше, чем есть
+	// смысл держаться approach point (< min — ещё рано, запас высоты
+	// избыточен), не позже, чем останется время на сам манёвр (> max —
+	// уже нужно было включаться раньше).
+	finalDivertMinTimeToCatch = 3.0 // с
+	finalDivertMaxTimeToCatch = 7.0 // с
+
+	// finalDivertVerticalRatioMax — гейт по вертикальному каналу
+	// строго МЕНЬШЕ 1.0: при 0.95-0.98 вертикаль формально «под контролем»,
+	// но боковой тяги (finalDivertMinLatAuthority) практически ещё нет —
+	// см. horizontalAccel=sqrt(max²-vert²) в landingThrustEnvelope, эта
+	// величина быстро схлопывается к нулю именно у границы 1.0.
+	finalDivertVerticalRatioMax = 0.85
+
+	// finalDivertMinLatAuthority — минимальное боковое ускорение (м/с²),
+	// которое должно остаться ПОСЛЕ вертикального приоритета, прежде чем
+	// открывать терминальный боковой канал.
+	finalDivertMinLatAuthority = 5.0
+)
+
+// towerRelativeState — Stage 4.27: геометрия, общая для finalDivertTargetState
+// и landingBurnApproachTargetState, вынесена один раз, чтобы обе цели читали
+// РОВНО одно и то же положение/скорость цапф в осях башни, а расходились
+// только в том, какую (along,across) точку они считают целью.
+//
+// nav.Position/nav.Velocity — то, чем распоряжается наведение (тот же приём,
+// что в landingHorizontalPositionError); b.attitude.Orientation/Omega — тело
+// истинное, как и у catchPoint везде в catch_tower.go, смещение цапф мало и
+// второго порядка относительно ошибки сенсора.
+func (b *Booster) towerRelativeState(nav orbit.NavState) (along, across, alongVel, acrossVel float64) {
+	point, pointVelocity := b.catchPoint(VehicleState{Position: nav.Position, Velocity: nav.Velocity})
+	along, across, _ = b.tower.decompose(point, b.elapsed)
+
+	ground := physics.ECIToECEF(pointVelocity.Sub(physics.CorotatingVelocity(point)), b.elapsed)
+	alongVel = ground.Dot(b.tower.along)
+	acrossVel = ground.Dot(b.tower.across)
+	return along, across, alongVel, acrossVel
+}
+
+// finalDivertTargetState возвращает боковую ошибку положения и скорость
+// относительно ПЛОСКОСТИ ЗАХВАТА (Along/Across осей башни, см. catch_tower.go),
+// а не landingHorizontalPositionError/landingHorizontalVelocity (East/North к
+// landingAimPoint) — BoosterFinalDivert целится в руки, а не в точку на земле
+// под столом. Точка отсчёта скорости не привязана к нулю специально: первый
+// проход берёт targetAlongVel=targetAcrossVel=0 (см. константы выше), а не
+// пытается заранее моделировать остаточную скорость "в руки".
+func (b *Booster) finalDivertTargetState(nav orbit.NavState) (posErr, velErr physics.Vec3) {
+	along, across, alongVel, acrossVel := b.towerRelativeState(nav)
+	targetAlong, targetAcross := b.tower.trackedTarget(0)
+
+	posErr = b.towerLateralVector(along-targetAlong, across-targetAcross)
+	velErr = b.towerLateralVector(alongVel, acrossVel)
+	return posErr, velErr
+}
+
+func (b *Booster) finalDivertTranslationalTargetState(nav orbit.NavState) (posErr, velErr physics.Vec3) {
+	along, across, alongVel, acrossVel := b.captureTranslationalState(nav)
+	targetAlong, targetAcross := b.tower.trackedTarget(0)
+
+	posErr = b.towerLateralVector(along-targetAlong, across-targetAcross)
+	velErr = b.towerLateralVector(alongVel, acrossVel)
+	return posErr, velErr
+}
+
+func (b *Booster) towerLateralVector(along, across float64) physics.Vec3 {
+	earthFixed := b.tower.along.Scale(along).Add(b.tower.across.Scale(across))
+	return physics.ECEFToECI(earthFixed, b.elapsed)
+}
+
+// landingApproachTimeToGo computes the kinematic time-to-go to the
+// C¹ capture-corridor handover gate above the catch plane.
+
+// landingBurnApproachTargetState — Stage 4.27: цель BoosterLandingBurn ДО
+// FinalDivert смещена от catch point на dStage метров вдоль оси захода
+// (Along), а не в саму точку между руками. Почему: старый закон весь
+// импульс целился прямо в landingAimPoint≈catch point, а первые ~10-15 с
+// после розжига боковой authority физически нет (Stage 4.25 latAccelRaw/
+// latAccelAvailable) — корпус на инерции проходит цель НАСКВОЗЬ, и когда
+// authority наконец появляется, цель уже позади: то самое "оказался ЗА
+// башней", видимое в CATCH PLANE (along отрицательный). approachPoint —
+// точка ПЕРЕД башней на дистанции честного тормозного пути: закон
+// останавливает along-скорость ДО цели, а не пытается развернуть погоню
+// на инерции без топлива на манёвр. Реальный подход к самим рукам —
+// работа FinalDivert (finalDivertTargetState), на его собственном, уже
+// подтверждённом коротком горизонте.
+func (b *Booster) landingApproachTimeToGo(nav orbit.NavState) float64 {
+	heightToGate := math.Max(b.catchAltitude(nav.Altitude)-captureBrakingHeight, 12.0)
+	descent := math.Max(-nav.RadialVelocity, captureHandoverDescentSpeed)
+	minTgo := 3.2
+	if b.catchAltitude(nav.Altitude) < 135.0 {
+		minTgo = 5.0
+	}
+	return physics.Clamp(2*heightToGate/(descent+captureHandoverDescentSpeed), minTgo, 18.0)
+}
+
+func (b *Booster) landingBurnApproachTargetState(nav orbit.NavState, _ float64) (posErr, velErr physics.Vec3) {
+	if b.abortReason != landingAbortNone {
+		return b.landingHorizontalPositionError(nav), landingHorizontalVelocity(nav)
+	}
+	along, across, alongVel, acrossVel := b.captureTranslationalState(nav)
+	targetAlong, targetAcross := b.tower.trackedTarget(b.towerArmAcross)
+	gateOffset := captureHandoverAlongOffset
+	if acrossClear := math.Abs(across - targetAcross); acrossClear > 8.5 {
+		mouthSafe := b.tower.armMouthOffset() + 2.5
+		gateOffset = math.Max(gateOffset, mouthSafe*physics.Clamp((acrossClear-8.5)/2.5, 0, 1))
+	}
+	targetAlong += gateOffset
+
+	posErr = b.towerLateralVector(along-targetAlong, across-targetAcross)
+	velErr = b.towerLateralVector(alongVel+captureHandoverAlongSpeed, acrossVel)
+	return posErr, velErr
+}
+
+// updateFinalDivertGate решает, пора ли переключить боковой канал
+// посадочного импульса на короткий терминальный ZEM/ZEV (BoosterFinalDivert).
+// Вызывается КАЖДЫЙ такт, пока фаза остаётся BoosterLandingBurn (см.
+// updatePhase) — необратимо, как и даунселект группы камер: однажды войдя в
+// BoosterFinalDivert, фаза назад не возвращается, поэтому гейт защёлкивает
+// решение, а не переключается туда-обратно при шумном такте у самой границы.
+//
+// Stage 4.29 — гейт больше НЕ требует terminal (трёхкамерной) группы
+// (threeCenterReady убран): engine-group downselect — вопрос эффективности
+// вертикального торможения, а не предусловие бокового манёвра. Если группа
+// 13 или 5 уже даёт достаточную authority (authorityReady) и время до
+// плоскости захвата в разумном окне (timeReady), нет физической причины
+// ждать даунселекта — задержка ровно и есть то, из-за чего FinalDivert
+// открывался слишком поздно (Stage 4.25-4.27 разбор).
+//
+// approachReady заменил closeEnough/slowEnough к САМОЙ плоскости захвата:
+// с approach-point стратегией (landingBurnApproachTargetState) расстояние
+// до неё намеренно не сходится к нулю, гейт должен мерить расстояние до
+// approach point, к которому реально ведёт BoosterLandingBurn.
+func (b *Booster) updateFinalDivertGate(nav orbit.NavState) {
+	if b.gfoldCommandUsable() {
+		return
+	}
+	catchAlt := b.catchAltitude(nav.Altitude)
+	descent := -nav.RadialVelocity
+	// Терминальный боковой режим физически относится только к ближнему подходу
+	// к башне на дозвуковой малой скорости, а не к высотному торможению на 2–3 км.
+	if catchAlt <= 0 || catchAlt > captureBrakingHeight+10.0 || descent > 34.0 {
+		return
+	}
+	if b.gfold.executed && !b.gfoldCommandUsable() {
+		tgo := b.timeToCatchPlaneEstimate(nav)
+		if tgo > 0 && tgo <= finalDivertMaxTimeToCatch {
+			log.Printf("🪂 FINAL DIVERT: резерв после потери G-FOLD на T+%.1f с, tgoCatch=%.1f с",
+				b.elapsed, tgo)
+			b.phase = BoosterFinalDivert
+			return
+		}
+	}
+	mass, maxThrustAccel, verticalAccel := b.landingThrustEnvelope(nav)
+	if mass <= 0 || maxThrustAccel <= 0 {
+		return
+	}
+	verticalReady := verticalAccel/maxThrustAccel < finalDivertVerticalRatioMax
+	if !verticalReady {
+		return
+	}
+
+	availableLat := math.Sqrt(math.Max(maxThrustAccel*maxThrustAccel-verticalAccel*verticalAccel, 0))
+	authorityReady := availableLat > finalDivertMinLatAuthority
+	if !authorityReady {
+		return
+	}
+
+	approachErr, approachVel := b.landingBurnApproachTargetState(nav, availableLat)
+	approachReady := approachErr.Norm() < finalDivertApproachDistanceMax &&
+		approachVel.Norm() < finalDivertApproachSpeedMax
+	if !approachReady {
+		return
+	}
+
+	tgoCatch := b.timeToCatchPlaneEstimate(nav)
+	timeReady := !math.IsNaN(tgoCatch) &&
+		tgoCatch > finalDivertMinTimeToCatch && tgoCatch < finalDivertMaxTimeToCatch
+	if !timeReady {
+		return
+	}
+
+	log.Printf("🪂 FINAL DIVERT: переход на T+%.1f с (approach err=%.1f м v=%.1f м/с, "+
+		"вертикаль %.0f%% от макс. тяги, доступно боковое ускорение %.1f м/с², tgoCatch=%.1f с, группа=%d)",
+		b.elapsed, approachErr.Norm(), approachVel.Norm(), 100*verticalAccel/maxThrustAccel,
+		availableLat, tgoCatch, b.propulsion.Commissioned)
+	b.phase = BoosterFinalDivert
+}
+
+// timeToCatchPlaneEstimate оценивает кинематическое время торможения с текущей
+// скорости снижения до скорости захвата landingTouchdownSpeed на высоте catchAlt.
+func (b *Booster) timeToCatchPlaneEstimate(nav orbit.NavState) float64 {
+	catchAlt := b.catchAltitude(nav.Altitude)
+	if catchAlt <= 0 {
+		return 0
+	}
+	descent := -nav.RadialVelocity
+	if descent <= 1e-6 {
+		return math.NaN()
+	}
+	return 2 * catchAlt / (descent + landingTouchdownSpeed)
+}
+
+// logFinalDivertGuidance — диагностика Stage 4.23, расширенная Stage 4.24
+// по конкретному подозрению: числа первого прогона (T+332: err=266м,
+// v=15.7м/с, но latAccelCmd всего 0.76 при доступных ~17) не сходятся с
+// неравенством треугольника для ZEM/ZEV ни при каком tgo из [4,6] — то есть
+// либо векторы не те, что реально участвуют в законе, либо где-то есть
+// скрытый знак/масштаб. Поля ниже читают КЭШИРОВАННЫЕ значения из
+// landingHorizontalAccelDemand (finalDivertPosErr/AVel/ARaw/...), а не
+// пересчитывают их заново — лог структурно не может разойтись с тем, что
+// реально ушло в команду, это и было целью Stage 4.24.
+//
+// dPosErr/dt проверяет второй, независимый инвариант: в квазинеподвижной
+// системе координат башни производная позиционной ошибки обязана почти
+// совпадать с velErr (это ОДНА и та же физическая скорость, посчитанная
+// двумя разными путями — вычитанием соседних кадров и проекцией скорости).
+// Расхождение знака или масштаба между ними — прямая улика на sign/frame
+// bug, а не просто "агрессивный ZEM/ZEV".
+func (b *Booster) logFinalDivertGuidance(nav orbit.NavState) {
+	if b.phase != BoosterFinalDivert {
+		return
+	}
+	if b.finalDivertLogLastAt == math.Trunc(b.elapsed) {
+		return
+	}
+	if b.captureApproachActive() {
+		b.finalDivertLogLastAt = math.Trunc(b.elapsed)
+		log.Printf("🪂 CAPTURE T+%.1f с: высота %.1f м, снижение %.2f м/с, "+
+			"смещение %.1f м, снос %.2f м/с",
+			b.elapsed, nav.Altitude, -nav.RadialVelocity, b.finalDivertPosErr.Norm(),
+			b.finalDivertVelErr.Norm())
+		return
+	}
+
+	posErr, velErr := b.finalDivertPosErr, b.finalDivertVelErr
+	aPos, aVel, aRaw := b.finalDivertAPos, b.finalDivertAVel, b.finalDivertARaw
+	aAfterClamp, engineCommand := b.finalDivertAAfterClamp, b.finalDivertEngineCommand
+
+	_, maxThrustAccel, verticalAccel := b.landingThrustEnvelope(nav)
+	availableLat := math.Sqrt(math.Max(maxThrustAccel*maxThrustAccel-verticalAccel*verticalAccel, 0))
+
+	// aAfterVerticalPriority/tilt — РЕАЛЬНО достижимое после margin-клипа
+	// (landingAuthorityConstrainedThrust: тот же приоритет вертикали и
+	// q-aware ограничение по располагаемому моменту, что и в
+	// logTerminalGuidance/engineAccelAchievable) — самая близкая к
+	// "aActuallyProduced" величина, которая у нас вообще есть: отдельного
+	// измеренного (лагового) канала для БОКОВОЙ составляющей тяги
+	// двигателей, в отличие от рулей (terminalFinAccelAchieved), в
+	// симуляторе нет.
+	aAfterVerticalPriority, engineTilt := 0.0, math.NaN()
+	if mass := b.dryMass() + b.sensedFuelMass; mass > 0 {
+		desired, _, _, _ := b.landingAuthorityConstrainedThrust(nav)
+		tVertical := desired.Dot(nav.Frame.Up)
+		tHorizontal := desired.Sub(nav.Frame.Up.Scale(tVertical))
+		aAfterVerticalPriority = tHorizontal.Norm() / mass
+		engineTilt = math.Atan2(tHorizontal.Norm(), tVertical) * physics.RadToDeg
+	}
+
+	along := physics.ECEFToECI(b.tower.along, b.elapsed)
+	across := physics.ECEFToECI(b.tower.across, b.elapsed)
+	radialVel, angleDeg := math.NaN(), math.NaN()
+	if pn := posErr.Norm(); pn > 1e-9 {
+		radialVel = posErr.Dot(velErr) / pn
+		if vn := velErr.Norm(); vn > 1e-9 {
+			cos := physics.Clamp(posErr.Dot(velErr)/(pn*vn), -1, 1)
+			angleDeg = math.Acos(cos) * physics.RadToDeg
+		}
+	}
+
+	log.Printf("🪂 FINAL DIVERT T+%.1f с: tgoActual=%.1f с (закон использует %.1f) "+
+		"alongErr=%.1f acrossErr=%.1f м alongVelErr=%.1f acrossVelErr=%.1f м/с "+
+		"radialVel=%+.1f м/с angle(posErr,velErr)=%.0f° "+
+		"aPos(вдоль/поперёк/|.|)=%.2f/%.2f/%.2f aVel(вдоль/поперёк/|.|)=%.2f/%.2f/%.2f "+
+		"aRaw(вдоль/поперёк/|.|)=%.2f/%.2f/%.2f "+
+		"aAfterClamp=%.2f aAfterVerticalPriority=%.2f aRequestedEngines=%.2f "+
+		"вертикаль=%.0f%% доступно_бок=%.2f м/с² tilt=%.1f°",
+		b.elapsed, b.timeToCatchPlaneEstimate(nav), b.finalDivertTgoUsed,
+		posErr.Dot(along), posErr.Dot(across), velErr.Dot(along), velErr.Dot(across),
+		radialVel, angleDeg,
+		aPos.Dot(along), aPos.Dot(across), aPos.Norm(),
+		aVel.Dot(along), aVel.Dot(across), aVel.Norm(),
+		aRaw.Dot(along), aRaw.Dot(across), aRaw.Norm(),
+		aAfterClamp.Norm(), aAfterVerticalPriority, engineCommand.Norm(),
+		100*verticalAccel/maxThrustAccel, availableLat, engineTilt)
+
+	if b.finalDivertPrevAt > 0 {
+		if dt := b.elapsed - b.finalDivertPrevAt; dt > 1e-6 {
+			dPosErrDt := posErr.Sub(b.finalDivertPrevPosErr).Scale(1 / dt)
+			diff := dPosErrDt.Sub(velErr)
+			log.Printf("🪂 FINAL DIVERT dPosErr/dt T+%.1f с: dPosErr/dt(вдоль/поперёк)=%.1f/%.1f м/с "+
+				"velErr(вдоль/поперёк)=%.1f/%.1f м/с разница(вдоль/поперёк)=%.1f/%.1f м/с",
+				b.elapsed, dPosErrDt.Dot(along), dPosErrDt.Dot(across),
+				velErr.Dot(along), velErr.Dot(across), diff.Dot(along), diff.Dot(across))
+		}
+	}
+
+	b.finalDivertPrevPosErr = posErr
+	b.finalDivertPrevAt = b.elapsed
+	b.finalDivertLogLastAt = math.Trunc(b.elapsed)
+}
+
+// terminalFinAccelAchieved — измеренный (прошлый такт) вклад решётчатых
+// рулей в ГОРИЗОНТАЛЬНОЕ ускорение, East/North/Up, м/с². Surfaces.Force —
+// связанные оси; поворот в мировые тем же приёмом, что и FinForce в
+// ForceModel (см. Step()). Вертикальная составляющая отбрасывается: ею
+// распоряжается отдельный, вертикальный канал (landingRequiredThrust), и
+// смешивать их значило бы дать вертикали то же ускорение дважды.
+func (b *Booster) terminalFinAccelAchieved(nav orbit.NavState) physics.Vec3 {
+	if nav.Position == (physics.Vec3{}) || nav.DynamicPressure <= 0 {
+		return physics.Vec3{}
+	}
+	mass := b.dryMass() + b.sensedFuelMass
+	if mass <= 0 || b.attitude.Surfaces == nil {
+		return physics.Vec3{}
+	}
+	worldForce := b.attitude.Orientation.Rotate(b.attitude.Surfaces.Force)
+	horizontal := worldForce.Sub(nav.Frame.Up.Scale(worldForce.Dot(nav.Frame.Up)))
+	return horizontal.Scale(1 / mass)
+}
+
+// logTerminalGuidance prints one line per elapsed second during the landing
+// burn: the split of the terminal lateral command between grid fins and
+// engine tilt (terminalLateralAccelCmd / terminalFinAccelAchieved), and the
+// resulting actuator commands — requested to isolate how much of the
+// touchdown miss is guidance/allocation and how much is estimator error.
+func (b *Booster) logTerminalGuidance(nav orbit.NavState) {
+	if b.phase != BoosterLandingBurn {
+		return
+	}
+	if b.terminalLogLastAt == math.Trunc(b.elapsed) {
+		return
+	}
+	b.terminalLogLastAt = math.Trunc(b.elapsed)
+
+	// x/vx — Stage 4.27: ошибка ДО approachPoint (кэш из
+	// landingHorizontalAccelDemand), не до landingAimPoint — с розжига
+	// BoosterLandingBurn целится не в башню напрямую, см.
+	// landingBurnApproachTargetState.
+	x := b.lateralPosErr
+	vx := b.lateralVelErr
+	requested := b.terminalLateralAccelCmd
+	finAccel := b.terminalFinAccelAchieved(nav)
+	// engineAccelRequested — что ТЕРМИНАЛЬНЫЙ ЗАКОН хочет от двигателя
+	// после вычета измеренного вклада рулей (см. landingHorizontalAccelDemand).
+	// Это НЕ то, что двигатель реально получит: landingAuthorityConstrainedThrust
+	// ниже применяет ещё вертикальный приоритет и q-aware ограничение
+	// authority поверх этого запроса.
+	engineAccelRequested := requested.Sub(finAccel)
+
+	mass := b.dryMass() + b.sensedFuelMass
+	perEngine := vehicle.ThrustAtAltitude(b.Config.FirstStage, physics.Atmosphere(nav.Altitude).Pressure)
+	maxThrustAccel, verticalAccelReq := 0.0, 0.0
+	if mass > 0 {
+		maxThrustAccel = perEngine * float64(b.propulsion.Commissioned) / mass
+		verticalAccelReq = b.landingRequiredThrust(nav) / mass
+	}
+
+	// engineAccelAchievable/engineTiltCommand — РЕАЛЬНОЕ решение guidance
+	// ПОСЛЕ всех защит (landingAuthorityConstrainedThrust: вертикальный
+	// приоритет, q-aware ограничение по располагаемому корректирующему
+	// моменту). Может законно упасть до нуля — это НЕ значит "недодал":
+	// когда verticalAccelReq уже сам по себе ≥ maxThrustAccel (типично в
+	// первые секунды после позднего/низкого розжига), боковому каналу
+	// физически не с чего забирать тягу, вся она уже не хватает на одну
+	// вертикаль. atan2 вместо acos: определён и на нулевом desired
+	// (0° тогда означает "тяги на коррекцию не попросили", а не
+	// "чисто вертикально" — за этим и следит engineAccelAchievable рядом).
+	desired, _, _, _ := b.landingAuthorityConstrainedThrust(nav)
+	engineTiltCommand, engineAccelAchievable := 0.0, 0.0
+	if mass > 0 {
+		tVertical := desired.Dot(nav.Frame.Up)
+		tHorizontal := desired.Sub(nav.Frame.Up.Scale(tVertical))
+		engineAccelAchievable = tHorizontal.Norm() / mass
+		engineTiltCommand = math.Atan2(tHorizontal.Norm(), tVertical) * physics.RadToDeg
+	}
+
+	predictedMiss := math.NaN()
+	if miss, _, _, _, ok := b.landingPredictedImpact(nav, b.elapsed); ok {
+		predictedMiss = miss
+	}
+
+	// latAccelRaw/latAccelAvailable — Stage 4.25: то же, что просили для
+	// FinalDivert, но здесь, в BoosterLandingBurn, где вопрос "закон хочет
+	// мало, или вертикаль душит закон, который хочет много" и был поднят.
+	// Кэш из landingHorizontalAccelDemand (b.lateralAccelRaw/Available), не
+	// пересчёт — raw записан ДО клипа по horizontalAccel, available это и
+	// есть потолок клипа.
+	latAccelRaw, latAccelAvailable := b.lateralAccelRaw, b.lateralAccelAvailable
+
+	// Along/Across — Stage 4.30: x/vx выше уже в этом базисе
+	// (landingBurnApproachTargetState строит их из b.tower.along/across),
+	// разложение — просто проекция, не пересчёт геометрии.
+	along := physics.ECEFToECI(b.tower.along, b.elapsed)
+	across := physics.ECEFToECI(b.tower.across, b.elapsed)
+
+	log.Printf("🎯 TERMINAL T+%.1f с: alt=%.0f м approachTgo=%.1f с xErr=%.1f м vxErr=%.2f м/с "+
+		"alongErr=%.1f acrossErr=%.1f м alongVel=%.1f acrossVel=%.1f м/с "+
+		"latAccelRaw=%.2f м/с² latAccelAvailable=%.2f м/с² latAccelCmd=%.2f м/с² "+
+		"finAccelUsed=%.2f м/с² engineAccelRequested=%.2f м/с² "+
+		"engineAccelAchievable=%.2f м/с² vertAccelReq=%.1f м/с² maxThrustAccel=%.1f м/с² "+
+		"finDeflection=%.1f° engineTiltCommand=%.1f° predictedMiss=%.0f м",
+		b.elapsed, nav.Altitude, b.landingApproachTimeToGo(nav), x.Norm(), vx.Norm(),
+		x.Dot(along), x.Dot(across), vx.Dot(along), vx.Dot(across),
+		latAccelRaw.Norm(), latAccelAvailable, requested.Norm(),
+		finAccel.Norm(), engineAccelRequested.Norm(),
+		engineAccelAchievable, verticalAccelReq, maxThrustAccel,
+		b.gridFinMeanDeflectionDeg(), engineTiltCommand, predictedMiss)
+}
+
+// gridFinMeanDeflectionDeg — среднее |отклонение| по всем решётчатым рулям,
+// градусы. Общий кусок для logTerminalGuidance/logCoastLateralApproach.
+func (b *Booster) gridFinMeanDeflectionDeg() float64 {
+	if b.gridFins == nil || b.gridFins.Count() == 0 {
+		return 0
+	}
+	sum := 0.0
+	for _, c := range b.gridFins.Command {
+		sum += math.Abs(c)
+	}
+	return sum / float64(b.gridFins.Count()) * physics.RadToDeg
+}
+
+// terminalFinMaxLatAccelEstimate — ОЦЕНКА (не измерение и не команда:
+// чистая функция ControlSurface.Force, без побочных эффектов на
+// SurfaceSet.Command/Deflection) потолка горизонтального ускорения,
+// которое рули физически МОГЛИ БЫ дать сейчас, если бы весь ход пошёл на
+// боковую силу. Сумма модулей силы каждого руля на его MaxDeflection —
+// оптимистичная верхняя граница (три руля Т-образно, не все их максимумы
+// одновременно складываются в одном направлении без остатка на момент),
+// но именно ТРЕНД по q/Mach вдоль пассивного участка и нужен для разбора
+// terminal guidance, а не точное число.
+func (b *Booster) terminalFinMaxLatAccelEstimate(nav orbit.NavState) float64 {
+	mass := b.dryMass() + b.sensedFuelMass
+	if mass <= 0 || b.gridFins == nil || b.gridFins.Count() == 0 {
+		return 0
+	}
+	airBody := b.sensedOrientation.RotateInverse(nav.AirRelativeVelocity)
+	mach := machNumber(nav.AirRelativeVelocity.Norm(), physics.Atmosphere(nav.Altitude).SoundSpeed)
+	sum := 0.0
+	for _, surface := range b.gridFins.Surfaces {
+		sum += surface.Force(surface.MaxDeflection, airBody, nav.DynamicPressure, mach).Norm()
+	}
+	return sum / mass
+}
+
+// interceptToIgnitionState converts a returnIntercept (ECI position/velocity
+// at some future flight time) into East/North miss and closing-velocity
+// vectors relative to the pad — the same target-frame decomposition
+// used by the return controller and by the retrospective validation.
+func (b *Booster) interceptToIgnitionState(intercept returnIntercept, fromElapsed float64, frame physics.LocalFrame) (posErr, velErr physics.Vec3) {
+	futureElapsed := fromElapsed + intercept.FlightTime
+	target := physics.GeodeticToECEF(b.landingAimPoint())
+	posECEF := physics.ECIToECEF(intercept.Position, futureElapsed)
+	tframe := physics.NewLocalFrame(target)
+	e, n, _ := tframe.Decompose(posECEF.Sub(target))
+	posErr = frame.East.Scale(e).Add(frame.North.Scale(n))
+
+	groundVelocity := intercept.Velocity.Sub(physics.CorotatingVelocity(intercept.Position))
+	groundECEF := physics.ECIToECEF(groundVelocity, futureElapsed)
+	ve, vn, _ := tframe.Decompose(groundECEF)
+	velErr = frame.East.Scale(ve).Add(frame.North.Scale(vn))
+	return posErr, velErr
+}
+
+// coastLateralQEnable, coastLateralQFull — плавное включение бокового
+// наведения рулей по скоростному напору (см. updateCoastLateralGuidance):
+// 0 на и ниже QEnable, полная сила на и выше QFull, гладко между ними
+// (smoothstep, тот же приём, что и у газового гейта разворота). Не ради
+// деления на ноль — на q=0 рули и так ничего не дают физически, — а чтобы
+// на входе в плотные слои команда не появлялась ступенькой.
+const (
+	coastLateralQEnable = 10000.0 // Па, 10 кПа
+	coastLateralQFull   = 60000.0 // Па, 60 кПа
+
+	// coastLateralMaxAccelFraction — доля от РЕАЛЬНО измеренного потолка
+	// (terminalFinMaxLatAccelEstimate), которую первому проходу разрешено
+	// просить. Остаток — запас на погрешность прогноза розжига и на то,
+	// что момент (удержание ориентации) остаётся первым приоритетом
+	// (AllocateForceTorque, forceTorqueSlack).
+	coastLateralMaxAccelFraction = 0.75
+
+	// coastLateralMaxAccelAbs — абсолютный потолок, м/с². Первый прогон на
+	// 6.0 снизил vxErr на розжиге с 84 до ~53 м/с (см. 🪶 COAST/🎯 TERMINAL
+	// в разборе terminal guidance) и промах со многих сотен метров до 54 м —
+	// архитектура подтверждена, поднято до 8.0 умеренным шагом (не сразу
+	// до измеренных 16-18 м/с² реальной authority рулей), как и предложено:
+	// сначала проверить, что даёт небольшая добавка, прежде чем разгонять
+	// команду до предела.
+	coastLateralMaxAccelAbs = 8.0
+
+	coastLateralMinTgo = 1.0
+)
+
+// updateCoastLateralGuidance commands the fins from the predicted ignition
+// position and velocity relative to the landing target.
+func (b *Booster) updateCoastLateralGuidance(nav orbit.NavState) {
+	b.coastLateralAccelCmd = physics.Vec3{}
+	b.coastAPos, b.coastAVel = physics.Vec3{}, physics.Vec3{}
+	if b.phase != BoosterCoast {
+		b.coastPredPosErr, b.coastPredVelErr, b.coastPredTgo = physics.Vec3{}, physics.Vec3{}, 0
+		return
+	}
+
+	ignitionAlt, feasible := b.landingIgnitionThreshold(nav)
+	if !feasible {
+		b.coastPredPosErr, b.coastPredVelErr, b.coastPredTgo = physics.Vec3{}, physics.Vec3{}, 0
+		return
+	}
+	intercept, forecastAltitude, ok := b.coastIgnitionIntercept(nav, ignitionAlt)
+	if !ok {
+		b.coastPredPosErr, b.coastPredVelErr, b.coastPredTgo = physics.Vec3{}, physics.Vec3{}, 0
+		return
+	}
+	posErr, velErr := b.interceptToIgnitionState(intercept, b.elapsed, nav.Frame)
+	tgoRaw := intercept.FlightTime
+	b.coastPredPosErr, b.coastPredVelErr, b.coastPredTgo = posErr, velErr, tgoRaw
+	b.recordIgnitionPrediction(nav, tgoRaw, forecastAltitude, posErr, velErr)
+
+	tgo := math.Max(tgoRaw, coastLateralMinTgo)
+	// Прогнозное наведение нулевого промаха (Zero-Effort Miss) в ворота входа
+	// посадочного импульса: за время импульса tBurn горизонтальная скорость
+	// velErr на равнозамедленном торможении сместит ступень ещё на ½·velErr·tBurn,
+	// поэтому суммарный ожидаемый промах у рук равен (posErr − mouthBias) + ½·velErr·tBurn.
+	// Постоянное боковое ускорение на интервале tgo сдвигает эту точку на
+	// ½·a·tgo·(tgo + tBurn), откуда следует закон без паразитной 180°-борьбы
+	// позиционного и скоростного каналов.
+	ignGround := intercept.Velocity.Sub(physics.CorotatingVelocity(intercept.Position))
+	ignDescent := math.Max(-ignGround.Dot(intercept.Position.Unit()), 50.0)
+	tBurn := physics.Clamp(2*math.Max(ignitionAlt-b.tower.CatchHeight, 100.0)/(ignDescent+captureContactSpeed), 8.0, 26.0)
+
+	mouthBias := physics.Vec3{}
+	if b.abortReason == landingAbortNone {
+		alongECI := physics.ECEFToECI(b.tower.along, b.elapsed+tgoRaw)
+		me, mn, _ := nav.Frame.Decompose(alongECI.Scale(captureHandoverAlongOffset))
+		mouthBias = nav.Frame.East.Scale(me).Add(nav.Frame.North.Scale(mn))
+	}
+	denom := tgo * (tgo + tBurn)
+	aPos := posErr.Sub(mouthBias).Scale(-2.0 / denom)
+	aVel := velErr.Scale(-tBurn / denom)
+	b.coastAPos, b.coastAVel = aPos, aVel
+	cmd := aPos.Add(aVel)
+
+	finMax := b.terminalFinMaxLatAccelEstimate(nav)
+	ceiling := math.Min(coastLateralMaxAccelFraction*finMax, coastLateralMaxAccelAbs)
+	if ceiling <= 0 {
+		return
+	}
+	if n := cmd.Norm(); n > ceiling {
+		cmd = cmd.Scale(ceiling / n)
+	}
+
+	factor := smoothstep(coastLateralQEnable, coastLateralQFull, nav.DynamicPressure)
+	b.coastLateralAccelCmd = cmd.Scale(factor)
+}
+
+// coastIgnitionValidationWindow — Stage 4.19: горизонт, за который назад
+// хранятся прогнозы состояния на розжиге (recordIgnitionPrediction), с.
+// 30 секунд с запасом покрывает участок, где predIgnVxErr гулял (T+287 и
+// позже) — глубже коастинг не интересен для этой проверки, там прогноз
+// ещё не обязан быть точным.
+const coastIgnitionValidationWindow = 30.0
+
+// coastIgnitionPrediction — один снимок прогноза состояния на розжиге,
+// сделанный в момент madeAt (см. recordIgnitionPrediction). Хранит не
+// только сам прогноз (pos/vel/tgoAtMake), но и достаточно исходного
+// состояния (snapPosition/snapVelocity/snapMass/targetAltitude), чтобы на
+// ФАКТИЧЕСКОМ розжиге заново прогнать oraclePredictCoastIntercept с ТЕМИ
+// ЖЕ входами, что и оригинальный (фиксированный) прогноз — единственная
+// переменная эксперимента обязана быть ориентация, не что-то ещё.
+type coastIgnitionPrediction struct {
+	madeAt         float64
+	tgoAtMake      float64
+	targetAltitude float64
+	pos, vel       physics.Vec3
+	snapPosition   physics.Vec3
+	snapVelocity   physics.Vec3
+	snapMass       float64
+
+	// snapOrientation/snapOmega/snapCommandedDir/snapCommandedRate — Stage
+	// 4.21: the REAL attitude/reference-governor state AT madeAt, not at
+	// actual ignition. V1a's retrospective run (v1PredictCoastIntercept,
+	// called from logIgnitionPredictorValidation) seeds its own Q/ω from
+	// these — seeding from b.attitude.Orientation/Omega at validation time
+	// would start the simulated trajectory from wherever the body actually
+	// was AT IGNITION, tens of seconds later than madeAt, making the
+	// comparison meaningless.
+	snapOrientation   physics.Quaternion
+	snapOmega         physics.Vec3
+	snapCommandedDir  physics.Vec3
+	snapCommandedRate float64
+}
+
+// recordIgnitionPrediction сохраняет снимок прогноза раз в секунду (тот же
+// throttle, что у видимого лога) и выбрасывает то, что старше
+// coastIgnitionValidationWindow — не каждый такт: история нужна для чтения
+// глазами при валидации, а не для плотного ряда.
+func (b *Booster) recordIgnitionPrediction(nav orbit.NavState, tgoRaw, ignitionAlt float64, posErr, velErr physics.Vec3) {
+	if tgoRaw > coastIgnitionValidationWindow {
+		return
+	}
+	if b.coastIgnitionRecordLastAt == math.Trunc(b.elapsed) {
+		return
+	}
+	b.coastIgnitionRecordLastAt = math.Trunc(b.elapsed)
+
+	commandedDir := b.coastCommandedDir
+	if commandedDir == (physics.Vec3{}) {
+		commandedDir = b.attitude.Orientation.Rotate(physics.Vec3{X: 1})
+	}
+	b.coastIgnitionPredictions = append(b.coastIgnitionPredictions, coastIgnitionPrediction{
+		madeAt: b.elapsed, tgoAtMake: tgoRaw, targetAltitude: ignitionAlt,
+		pos: posErr, vel: velErr,
+		snapPosition: nav.Position, snapVelocity: nav.Velocity, snapMass: nav.Mass,
+		snapOrientation: b.attitude.Orientation, snapOmega: b.attitude.Omega,
+		snapCommandedDir: commandedDir, snapCommandedRate: b.coastCommandedRate,
+	})
+	cutoff := b.elapsed - coastIgnitionValidationWindow
+	i := 0
+	for i < len(b.coastIgnitionPredictions) && b.coastIgnitionPredictions[i].madeAt < cutoff {
+		i++
+	}
+	if i > 0 {
+		b.coastIgnitionPredictions = b.coastIgnitionPredictions[i:]
+	}
+}
+
+// coastAttitudeSample — одна запись реальной ориентации на пассивном
+// участке (см. coastAttitudeHistory).
+type coastAttitudeSample struct {
+	at     float64
+	orient physics.Quaternion
+}
+
+// recordCoastAttitude пишет реальную ориентацию каждый такт на Coast —
+// нужна помельче, чем секундный throttle остальной диагностики: без неё
+// oracle-подстановка не сможет достаточно точно смотреть на несколько
+// секунд вперёд от точки сравнения.
+func (b *Booster) recordCoastAttitude() {
+	if b.phase != BoosterCoast {
+		return
+	}
+	b.coastAttitudeHistory = append(b.coastAttitudeHistory, coastAttitudeSample{
+		at: b.elapsed, orient: b.attitude.Orientation,
+	})
+}
+
+// attitudeAtHistory возвращает ближайшую по времени записанную ориентацию.
+// Записи идут каждый такт (0.05 с) — ближайший сосед точнее интерполяции
+// не даёт ничего заметного и не требует slerp.
+func (b *Booster) attitudeAtHistory(at float64) (physics.Quaternion, bool) {
+	h := b.coastAttitudeHistory
+	if len(h) == 0 {
+		return physics.Quaternion{}, false
+	}
+	if at <= h[0].at {
+		return h[0].orient, true
+	}
+	if at >= h[len(h)-1].at {
+		return h[len(h)-1].orient, true
+	}
+	lo, hi := 0, len(h)-1
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if h[mid].at < at {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo > 0 && at-h[lo-1].at < h[lo].at-at {
+		return h[lo-1].orient, true
+	}
+	return h[lo].orient, true
+}
+
+// coastDirSample — one recorded value of b.coastCommandedDir at time at
+// (see coastCommandedDirHistory/recordCoastCommandedDir).
+type coastDirSample struct {
+	at  float64
+	dir physics.Vec3
+}
+
+// recordCoastCommandedDir пишет РЕАЛЬНОЕ b.coastCommandedDir каждый такт на
+// Coast — то же обоснование мелкой сетки, что и у recordCoastAttitude,
+// только для command-replay диагностики (Stage 4.22), не для oracle.
+func (b *Booster) recordCoastCommandedDir() {
+	if b.phase != BoosterCoast {
+		return
+	}
+	b.coastCommandedDirHistory = append(b.coastCommandedDirHistory, coastDirSample{
+		at: b.elapsed, dir: b.coastCommandedDir,
+	})
+}
+
+// commandedDirAtHistory — тот же ближайший-сосед поиск, что и
+// attitudeAtHistory, для coastCommandedDirHistory.
+func (b *Booster) commandedDirAtHistory(at float64) (physics.Vec3, bool) {
+	h := b.coastCommandedDirHistory
+	if len(h) == 0 {
+		return physics.Vec3{}, false
+	}
+	if at <= h[0].at {
+		return h[0].dir, true
+	}
+	if at >= h[len(h)-1].at {
+		return h[len(h)-1].dir, true
+	}
+	lo, hi := 0, len(h)-1
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if h[mid].at < at {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo > 0 && at-h[lo-1].at < h[lo].at-at {
+		return h[lo-1].dir, true
+	}
+	return h[lo].dir, true
+}
+
+// oraclePredictCoastIntercept — Stage 4.20, ДИАГНОСТИКА, никогда не
+// участвует в реальном наведении: тот же прогноз, что и
+// predictCoastIntercept (та же интеграция положения/скорости/гравитации/
+// сопротивления/подъёмной силы), но ориентация на каждом шаге берётся из
+// РЕАЛЬНО ЗАПИСАННОЙ истории (coastAttitudeHistory) вместо фиксированной
+// модели угла атаки — единственная манипулируемая переменная эксперимента.
+// snapshotAt — момент (b.elapsed), с которого делается прогноз: история
+// ищется от snapshotAt+t, то есть "что бустер РЕАЛЬНО делал дальше".
+// Имеет смысл только ПОСЛЕ того, как реальный розжиг уже случился и
+// история за весь этот интервал уже записана — вызывается из
+// logIgnitionPredictorValidation, никогда во время живого прогноза.
+func (b *Booster) oraclePredictCoastIntercept(snapshotAt float64, nav orbit.NavState, targetAltitude float64) (returnIntercept, bool) {
+	override := func(t, _ float64, _, _, _ physics.Vec3) (physics.Vec3, physics.Vec3) {
+		q, ok := b.attitudeAtHistory(snapshotAt + t)
+		if !ok {
+			return physics.Vec3{}, physics.Vec3{}
+		}
+		forward := q.Rotate(physics.Vec3{X: 1})
+		return forward, physics.Vec3{}
+	}
+	return b.predictCoastInterceptWithAttitude(nav, targetAltitude, 0, 0, override)
+}
+
+// logIgnitionPredictorValidation — Stage 4.19: на ФАКТИЧЕСКОМ розжиге
+// печатает, насколько каждый более ранний прогноз (recordIgnitionPrediction)
+// разошёлся с тем, что получилось на самом деле. Δ — разница МОДУЛЕЙ
+// (реальный минус предсказанный), тот же способ сравнения, что и в разборе
+// terminal guidance: он прямо отвечает на вопрос "прогноз позиции точнее
+// прогноза скорости, или нет", а не просто "насколько разошлись векторы".
+//
+// Вызывается ОДИН РАЗ, из updatePhase в момент перехода BoosterCoast →
+// BoosterLandingBurn — накопленная история после этого больше не нужна.
+// logIgnitionPredictorValidation additionally runs the oracle experiment
+// (Stage 4.20) for every retained snapshot: predictCoastIntercept re-run
+// from the SAME snapshot state and target altitude, with the ONE change
+// that orientation at every step comes from the real recorded flight
+// (oraclePredictCoastIntercept) instead of the fixed-offset model. Position
+// and velocity integration are otherwise identical, so any shrinkage in the
+// oracle Δv versus the fixed Δv isolates attitude as the cause — see the
+// discussion this was requested from.
+func (b *Booster) logIgnitionPredictorValidation(nav orbit.NavState) {
+	if len(b.coastIgnitionPredictions) == 0 {
+		return
+	}
+	actualPos := b.landingHorizontalPositionError(nav)
+	actualVel := landingHorizontalVelocity(nav)
+	actualPosN, actualVelN := actualPos.Norm(), actualVel.Norm()
+
+	for _, p := range b.coastIgnitionPredictions {
+		predPosN, predVelN := p.pos.Norm(), p.vel.Norm()
+
+		snapNav := orbit.NewNavState(p.snapPosition, p.snapVelocity, physics.Vec3{},
+			p.snapMass, 0, 0, p.madeAt, orbit.PhaseEntry)
+
+		oraclePosN, oracleVelN := math.NaN(), math.NaN()
+		if intercept, ok := b.oraclePredictCoastIntercept(p.madeAt, snapNav, p.targetAltitude); ok {
+			oraclePos, oracleVel := b.interceptToIgnitionState(intercept, p.madeAt, nav.Frame)
+			oraclePosN, oracleVelN = oraclePos.Norm(), oracleVel.Norm()
+		}
+
+		// V1a (Stage 4.21) — shadow-run only, not wired into any live
+		// guidance yet: same snapshot, own Q/ω forward through the real
+		// coast attitude law instead of oracle's recorded-history lookup.
+		v1PosN, v1VelN := math.NaN(), math.NaN()
+		if intercept, ok := b.v1PredictCoastIntercept(p.madeAt, snapNav, p.targetAltitude,
+			p.snapOrientation, p.snapOmega, p.snapCommandedDir, p.snapCommandedRate); ok {
+			v1Pos, v1Vel := b.interceptToIgnitionState(intercept, p.madeAt, nav.Frame)
+			v1PosN, v1VelN = v1Pos.Norm(), v1Vel.Norm()
+		}
+
+		// Command replay (Stage 4.22) — same plant as V1a, but the target
+		// direction is the REAL recorded b.coastCommandedDir instead of
+		// V1a's own missVec/tRemaining policy: isolates the 3D attitude/
+		// aero plant from that (possibly unstable) local policy.
+		replayPosN, replayVelN := math.NaN(), math.NaN()
+		if intercept, ok := b.commandReplayPredictCoastIntercept(p.madeAt, snapNav, p.targetAltitude,
+			p.snapOrientation, p.snapOmega); ok {
+			replayPos, replayVel := b.interceptToIgnitionState(intercept, p.madeAt, nav.Frame)
+			replayPosN, replayVelN = replayPos.Norm(), replayVel.Norm()
+		}
+
+		log.Printf("🔮 IGNITION PREDICTOR прогноз с T+%.1f с (за %.1f с до розжига, tgo тогда %.1f с): "+
+			"live Δx=%+.0f м Δv=%+.1f м/с (x=%.0f v=%.1f) | V1a Δx=%+.0f м Δv=%+.1f м/с (x=%.0f v=%.1f) "+
+			"| replay Δx=%+.0f м Δv=%+.1f м/с (x=%.0f v=%.1f) | oracle Δx=%+.0f м Δv=%+.1f м/с (x=%.0f v=%.1f) "+
+			"| реально x=%.0f м v=%.1f м/с",
+			p.madeAt, b.elapsed-p.madeAt, p.tgoAtMake,
+			actualPosN-predPosN, actualVelN-predVelN, predPosN, predVelN,
+			actualPosN-v1PosN, actualVelN-v1VelN, v1PosN, v1VelN,
+			actualPosN-replayPosN, actualVelN-replayVelN, replayPosN, replayVelN,
+			actualPosN-oraclePosN, actualVelN-oracleVelN, oraclePosN, oracleVelN,
+			actualPosN, actualVelN)
+	}
+	b.coastIgnitionPredictions = nil
+}
+
+// logCoastLateralApproach prints one line per elapsed second during the
+// coast phase (boostback burnout to landing-burn ignition): how the
+// tower-relative lateral error and closing speed evolve, how much real fin
+// authority (Force(), not a guess) is on the table at the current dynamic
+// pressure, and what updateCoastLateralGuidance is commanding with it —
+// requested to find where the 600+ m / 80+ m/s state handed to the landing
+// burn is actually created, and then to verify the Stage 4.17 fix against
+// it.
+func (b *Booster) logCoastLateralApproach(nav orbit.NavState) {
+	if b.phase != BoosterCoast {
+		return
+	}
+	if b.coastLogLastAt == math.Trunc(b.elapsed) {
+		return
+	}
+	b.coastLogLastAt = math.Trunc(b.elapsed)
+
+	x := b.landingHorizontalPositionError(nav)
+	vx := landingHorizontalVelocity(nav)
+	vz, vh := descentComponents(nav)
+	rho := physics.Atmosphere(nav.Altitude).Density * b.returnDensityFactor()
+
+	finActual := b.terminalFinAccelAchieved(nav)
+	finMax := b.terminalFinMaxLatAccelEstimate(nav)
+
+	// predXErr/predVxErr/tgoIgnition, aPos/aVel — читаются из кеша,
+	// посчитанного РОВНО ОДИН РАЗ в updateCoastLateralGuidance в этом же
+	// такте (тот же nav), а не пересчитываются здесь ещё раз тем же
+	// (недешёвым) predictCoastIntercept.
+	predXErr, predVxErr, tgoIgnition := b.coastPredPosErr.Norm(), b.coastPredVelErr.Norm(), b.coastPredTgo
+
+	// angle(aPos,aVel) — Stage 4.19: около 180° значит, что позиционный и
+	// скоростной члены закона тянут в противоположные стороны и вычитаются
+	// друг из друга, а не складываются — тогда маленький |latAccelCmd| не
+	// значит "почти ничего не нужно", а значит "два больших требования
+	// почти взаимно гасят друг друга". cmd·v/fin·v — знак говорит, гасит
+	// ли фактический вклад рулей горизонтальную скорость (отрицательный)
+	// или наращивает её (положительный), чего одни модули не показывают.
+	angleDeg := math.NaN()
+	if pn, vn := b.coastAPos.Norm(), b.coastAVel.Norm(); pn > 1e-9 && vn > 1e-9 {
+		cos := physics.Clamp(b.coastAPos.Dot(b.coastAVel)/(pn*vn), -1, 1)
+		angleDeg = math.Acos(cos) * physics.RadToDeg
+	}
+	cmdDotV := b.coastLateralAccelCmd.Dot(vx)
+	finDotV := finActual.Dot(vx)
+
+	predictedMiss := math.NaN()
+	if miss, _, _, _, ok := b.landingPredictedImpact(nav, b.elapsed); ok {
+		predictedMiss = miss
+	}
+
+	log.Printf("🪶 COAST T+%.1f с: alt=%.0f м xErr=%.0f м vxErr=%.1f м/с "+
+		"vz=%.1f м/с vh=%.1f м/с rho=%.4f кг/м³ q=%.0f Па tgoIgnition=%.1f с "+
+		"aPos=%.2f aVel=%.2f angle(aPos,aVel)=%.0f° latAccelCmd=%.2f м/с² cmd·v=%+.0f fin·v=%+.0f "+
+		"finDeflection=%.1f° finAccelActual=%.2f м/с² finAccelMax=%.2f м/с² "+
+		"predIgnXErr=%.0f м predIgnVxErr=%.1f м/с predictedMiss=%.0f м",
+		b.elapsed, nav.Altitude, x.Norm(), vx.Norm(),
+		vz, vh, rho, nav.DynamicPressure, tgoIgnition,
+		b.coastAPos.Norm(), b.coastAVel.Norm(), angleDeg, b.coastLateralAccelCmd.Norm(), cmdDotV, finDotV,
+		b.gridFinMeanDeflectionDeg(), finActual.Norm(), finMax,
+		predXErr, predVxErr, predictedMiss)
 }
 
 // landingDesiredThrust строит полный 3D требуемый вектор тяги (Н, местные
@@ -1539,14 +2798,42 @@ func (b *Booster) landingHorizontalAccelDemand(nav orbit.NavState) physics.Vec3 
 // saturated=true означает, что горизонтальная часть была урезана —
 // выставляется явно, не молча (п.8,13,29 Stage 4.4: "Не генерировать
 // невозможную команду", "не NaN").
+func (b *Booster) gfoldActiveFor(nav orbit.NavState) bool {
+	return b.gfoldCommandUsable() && nav.Frame.Up.Norm() > 0.5 && nav.Position.Norm() > 0.5*physics.EarthRadius
+}
+
 func (b *Booster) landingDesiredThrust(nav orbit.NavState) (vec physics.Vec3, saturated bool) {
-	// The convex solution remains the long-horizon feasibility and ignition
-	// planner. Execution closes the loop on the measured tower-relative state:
-	// the solver model omits the rapidly changing drag and engine/attitude
-	// transients, so replaying its open-loop thrust samples near the arms gave a
-	// repeatable position bias. The vertical reference below is paired with a
-	// two-axis position/velocity feedback law in landingTerminalThrust.
-	desired := b.landingTerminalThrust(nav)
+	if b.captureApproachActive() {
+		return b.captureThrust(nav)
+	}
+	// The optimiser supplies a feed-forward trajectory and gfoldTrack closes
+	// the loop on the measured state. A failed or stale plan hands control to
+	// the bounded terminal feedback law. A valid plan still needs the same
+	// fin/engine force split: the fins can supply part of its horizontal
+	// command without spending engine thrust on an unnecessary tilt.
+	gfoldActive := b.gfoldActiveFor(nav)
+	var desired physics.Vec3
+	if gfoldActive {
+		desired = b.gfold.command
+		mass := b.dryMass() + b.sensedFuelMass
+		if mass > 0 {
+			vertical := nav.Frame.Up.Scale(desired.Dot(nav.Frame.Up))
+			finCommand := desired.Sub(vertical).Scale(1 / mass)
+			finCeiling := b.terminalFinMaxLatAccelEstimate(nav)
+			if n := finCommand.Norm(); n > finCeiling && n > 0 {
+				finCommand = finCommand.Scale(finCeiling / n)
+			}
+			b.terminalLateralAccelCmd = finCommand
+			// Use the measured force from the preceding attitude step, as in
+			// fallback guidance. The same acceleration must not be counted
+			// once from the fins and again from the engines.
+			desired = desired.Sub(b.terminalFinAccelAchieved(nav).Scale(mass))
+		} else {
+			b.terminalLateralAccelCmd = physics.Vec3{}
+		}
+	} else {
+		desired = b.landingTerminalThrust(nav)
+	}
 
 	tVertical := desired.Dot(nav.Frame.Up)
 	tHorizontal := desired.Sub(nav.Frame.Up.Scale(tVertical))
@@ -1596,7 +2883,7 @@ func (b *Booster) landingDesiredThrust(nav orbit.NavState) (vec physics.Vec3, sa
 	//
 	// Если боковая цель в эту броню не помещается, жертвуется ИМЕННО она:
 	// промах — исход, скорость касания — нет.
-	if tMaxGroup > 0 {
+	if tMaxGroup > 0 && !gfoldActive && nav.Position != (physics.Vec3{}) {
 		need := b.landingRequiredThrust(nav)
 		if need > tMaxGroup {
 			need = tMaxGroup
@@ -1680,7 +2967,10 @@ func (b *Booster) landingDesiredThrust(nav orbit.NavState) (vec physics.Vec3, sa
 	// ровно вертикали, и требует её тем строже, чем меньше осталось.
 	lim := math.Min(landingPoweredMaxTilt,
 		math.Min(b.catchTiltLimit(nav), landingUprightTiltLimit(nav.Altitude)))
-	if lim < math.Pi/2 {
+	if !gfoldActive && !b.captureStaging && b.abortReason == landingAbortNone && b.catchAltitude(nav.Altitude) < 135.0 {
+		lim = math.Min(lim, 16.0*physics.DegToRad)
+	}
+	if lim < math.Pi/2 && nav.Position != (physics.Vec3{}) {
 		vertical := vec.Dot(nav.Frame.Up)
 		horizontal := vec.Sub(nav.Frame.Up.Scale(vertical))
 		maxHorizontal := math.Max(vertical, 0) * math.Tan(lim)
@@ -1717,8 +3007,8 @@ func (b *Booster) landingDesiredThrust(nav orbit.NavState) (vec physics.Vec3, sa
 // landingUprightTilt: у земли ступень стоит вертикально и садится туда,
 // где она есть, даже если это не площадка.
 const (
-	landingPoweredMaxTilt  = 20 * physics.DegToRad
-	landingUprightAltitude = 300.0
+	landingPoweredMaxTilt  = 26 * physics.DegToRad
+	landingUprightAltitude = 115.0
 	landingUprightTilt     = 3 * physics.DegToRad
 	landingUprightWide     = 20 * physics.DegToRad
 )
@@ -1994,7 +3284,7 @@ func (b *Booster) groupAccelEnvelope(nav orbit.NavState, n int) (aMin, aMax floa
 		return 0, 0
 	}
 	perEngine := vehicle.ThrustAtAltitude(b.Config.FirstStage, physics.Atmosphere(nav.Altitude).Pressure)
-	minThrottle := b.propulsion.Engines[0].Config.MinThrottle
+	minThrottle := b.minimumPhysicalThrustFraction()
 	g := physics.GravityMagnitudeAtAltitude(nav.Altitude)
 	drag := b.landingDragDecel(nav)
 	aMin = perEngine*float64(n)*minThrottle/mass - g + drag
@@ -2024,7 +3314,14 @@ func landingStoppingDistance(vz, aDecel float64) float64 {
 // запас, отрицательный — на этом замедлении аппарат физически не успевает
 // погасить скорость до касания (см. п.7-9 Stage 4.3).
 func (b *Booster) landingStoppingMargin(nav orbit.NavState, aDecel float64) float64 {
-	return b.catchAltitude(nav.Altitude) - landingStoppingDistance(-nav.RadialVelocity, aDecel)
+	return b.landingStoppingHeight(nav.Altitude) - landingStoppingDistance(-nav.RadialVelocity, aDecel)
+}
+
+func (b *Booster) landingStoppingHeight(altitude float64) float64 {
+	if b.phase == BoosterCatchMissed {
+		return altitude
+	}
+	return b.catchAltitude(altitude)
 }
 
 // updateLandingEngineGroup продвигает НЕОБРАТИМУЮ последовательность групп
@@ -2102,9 +3399,9 @@ const hoverReigniteSpeed = 8.0
 // updateHoverPulse удерживает ступень на высоте, когда непрерывное
 // зависание физически невозможно.
 //
-// Считаем арифметику. Минимальная тяга группы из трёх камер на этой массе —
-// 3.07 МН при весе 2.90 МН: тяговооружённость 1.06, и ступень ОБЯЗАНА
-// подниматься, сколько бы наведение ни просило висеть. Одна камера на
+// Минимальная фактическая тяга группы может превышать вес ступени:
+// дросселировать ещё ниже нельзя, и ступень ОБЯЗАНА подниматься, сколько бы
+// наведение ни просило висеть. Одна камера на
 // полном газе даёт 2.56 МН — тяговооружённость 0.88, она снижение не
 // держит. Вес лежит МЕЖДУ двумя соседними ступенями лестницы, и
 // непрерывного решения «висеть» у этой ступени нет — ровно та же причина,
@@ -2126,7 +3423,7 @@ func (b *Booster) updateHoverPulse(nav orbit.NavState) {
 	if perEngine <= 0 || len(b.propulsion.Engines) == 0 {
 		return
 	}
-	minThrottle := b.propulsion.Engines[0].Config.MinThrottle
+	minThrottle := b.minimumPhysicalThrustFraction()
 	mass := b.dryMass() + b.sensedFuelMass
 	weight := mass * physics.GravityMagnitudeAtAltitude(nav.Altitude)
 
@@ -2202,7 +3499,7 @@ func (b *Booster) updateLandingEngineGroup(nav orbit.NavState, dt float64) {
 		b.landingGroupDwell = 0
 		return
 	}
-	minThrottle := b.propulsion.Engines[0].Config.MinThrottle
+	minThrottle := b.minimumPhysicalThrustFraction()
 
 	// Полный 3D вектор (вертикаль+горизонталь, уже ограниченный по
 	// authority — см. landingAuthorityConstrainedThrust, Stage 4.6), а не
@@ -2236,6 +3533,7 @@ func (b *Booster) updateLandingEngineGroup(nav orbit.NavState, dt float64) {
 	}
 
 	next := landingEngineSequence[idx+1]
+	nextIndices := b.landingGroupIndices[idx+1]
 	minCurrent := perEngine * float64(current) * minThrottle
 	maxNext := perEngine * float64(next)
 	mass := b.dryMass() + b.sensedFuelMass
@@ -2246,20 +3544,39 @@ func (b *Booster) updateLandingEngineGroup(nav orbit.NavState, dt float64) {
 	// to stop before the catch plane, waiting for required to cross Tmin leaves
 	// one actuator time constant too little and produces the observed rebound.
 	aMinCurrent, _ := b.groupAccelEnvelope(nav, current)
+	aMinNext, _ := b.groupAccelEnvelope(nav, next)
 	descent := math.Max(-nav.RadialVelocity, 0)
 	// Also look at the thrust that the chambers are producing now. Turbopump
-	// and chamber pressure decay after a throttle reduction, so Tmin alone can
-	// badly understate the impulse already in the propulsion system.
+	// and chamber pressure decay over throttleFilterTime after a throttle
+	// reduction, after which the group settles at its steady aMinCurrent floor.
 	thrustDir := b.attitude.Orientation.Rotate(physics.Vec3{X: 1})
 	aActual := b.propulsion.TotalThrust*math.Max(thrustDir.Dot(nav.Frame.Up), 0)/mass - g
-	aBrakeCurrent := math.Max(aMinCurrent, aActual)
-	currentStopsEarly := aBrakeCurrent > 0 &&
-		landingStoppingDistance(descent, aBrakeCurrent) <= b.catchAltitude(nav.Altitude)
+	aDecayAvg := 0.5 * (math.Max(aActual, aMinCurrent) + aMinCurrent)
+	descentAfterDecay := math.Max(0, descent-math.Max(aDecayAvg, 0)*throttleFilterTime)
+	heightAfterDecay := b.landingStoppingHeight(nav.Altitude) - 0.5*(descent+descentAfterDecay)*throttleFilterTime
+	gfoldActive := b.gfoldActiveFor(nav)
+	aFloor := aMinCurrent
+	if gfoldActive {
+		aFloor = aMinNext
+	}
+	currentStopsEarly := aFloor > 0 &&
+		(heightAfterDecay <= 0 || landingStoppingDistance(descentAfterDecay, aFloor) <= heightAfterDecay)
 	// A stopping-distance trigger may make the current group unnecessary, but
-	// it cannot make the next group stronger. Never bypass its instantaneous
-	// thrust requirement during a handover.
-	canMeetDemand := required <= maxNext
-	currentIsExcess := required < minCurrent || currentStopsEarly
+	// it cannot make the next group stronger. When G-FOLD is actively flying an
+	// overlapping group pair (5→3), wait until the 3D thrust vector fits in next.
+	demandForNext := required
+	if gfoldActive {
+		if !currentStopsEarly && minCurrent < maxNext {
+			demandForNext = desired.Norm()
+		} else if minCurrent > maxNext && desired.Norm() <= minCurrent*1.04 {
+			demandForNext = b.landingVerticalDemand(nav, b.landingTerminalThrust(nav))
+		}
+	}
+	canMeetDemand := demandForNext <= maxNext
+	gfoldReadyForTerminal := gfoldActive && b.gfoldUsesCaptureGate() &&
+		next == b.terminalLandingEngineCount() && desired.Norm() <= 0.85*maxNext && descent <= 55.0
+	currentIsExcess := required < minCurrent || currentStopsEarly || gfoldReadyForTerminal ||
+		(gfoldActive && minCurrent > maxNext && desired.Norm() <= minCurrent*1.02)
 	if !canMeetDemand || !currentIsExcess {
 		b.landingGroupDwell = 0
 		return
@@ -2270,6 +3587,19 @@ func (b *Booster) updateLandingEngineGroup(nav orbit.NavState, dt float64) {
 	// attitude during this transient and is not guaranteed braking authority.
 	aMaxNext := perEngine*float64(next)/mass - g
 	marginNext := b.landingStoppingMargin(nav, aMaxNext)
+	if gfoldActive && b.gfoldUsesCaptureGate() {
+		aGateNext := 0.84*perEngine*float64(next)*math.Cos(20*physics.DegToRad)/mass - g
+		heightToGate := b.landingStoppingHeight(nav.Altitude) - captureBrakingHeight
+		stopDistToGate := 0.0
+		if descent > captureHandoverDescentSpeed {
+			if aGateNext <= 0 {
+				stopDistToGate = math.Inf(1)
+			} else {
+				stopDistToGate = (descent*descent - captureHandoverDescentSpeed*captureHandoverDescentSpeed) / (2 * aGateNext)
+			}
+		}
+		marginNext = math.Min(marginNext, heightToGate-stopDistToGate)
+	}
 	if marginNext < 0 {
 		// Следующая группа на своём максимуме газа физически не успевает
 		// погасить текущую вертикальную скорость до высоты 0 (см. п.9-10
@@ -2296,7 +3626,7 @@ func (b *Booster) updateLandingEngineGroup(nav orbit.NavState, dt float64) {
 	if ss := physics.Atmosphere(nav.Altitude).SoundSpeed; ss > 0 {
 		mach = nav.AirRelativeVelocity.Norm() / ss
 	}
-	availableNext := b.availableCorrectiveTorqueFor(nav, mach, b.landingGroupIndices[idx+1])
+	availableNext := b.availableCorrectiveTorqueFor(nav, mach, nextIndices)
 	if availableNext < predictedRequiredTorque {
 		b.landingGroupDwell = 0
 		return
@@ -2314,7 +3644,8 @@ func (b *Booster) updateLandingEngineGroup(nav orbit.NavState, dt float64) {
 		current, minCurrent/1e6, next, maxNext/1e6,
 		predictedRequiredTorque/1e6, next, availableNext/1e6)
 	b.landingGroupIndex = idx + 1
-	b.setEngineGroupIndices(b.landingGroupIndices[idx+1])
+	b.setEngineGroupIndices(nextIndices)
+	b.capturePairSelected = false
 	// Group shutdown and throttle are one coordinated propulsion command. A
 	// normalized throttle fraction from the larger group is not a conserved
 	// physical quantity; carrying it through the shutdown applies an unintended
@@ -2542,6 +3873,7 @@ func openLoopBodyAxis(position, flow physics.Vec3, angleOfAttackDeg float64) phy
 // атмосферой, что и физика полёта; функция сохранена как интерфейс
 // диагностической телеметрии.
 func (b *Booster) landingPredictedImpact(nav orbit.NavState, elapsedNow float64) (impactMiss, impactDownrange, impactCrossrange, flightTime float64, ok bool) {
+	nav.Time = elapsedNow
 	impact, ok := b.predictCoastIntercept(nav, 0, 0, b.ignitionAlignDelay(nav))
 	if !ok {
 		return 0, 0, 0, 0, false
@@ -2565,9 +3897,10 @@ func (b *Booster) Step(dt float64, elapsed float64, wind env.WindModel, densityF
 
 	altitude := b.state.Altitude()
 	windVel := b.windVelocity(wind, altitude)
+	// The state below is still at the start of the integration step.
 	nav := orbit.NewNavState(b.state.Position, b.state.Velocity, windVel,
 		b.dryMass()+b.state.FuelMass, b.propulsion.TotalThrust, cfgVacuumISP(b.Config),
-		elapsed, orbit.PhaseEntry)
+		b.elapsed, orbit.PhaseEntry)
 	nav.DynamicPressure *= b.returnDensityFactor()
 
 	atm := physics.Atmosphere(nav.Altitude)
@@ -2609,9 +3942,14 @@ func (b *Booster) Step(dt float64, elapsed float64, wind env.WindModel, densityF
 	navSensed.DynamicPressure *= b.returnDensityFactor()
 
 	b.updatePhase(navSensed, dt)
+	b.landingActuatorReady = false
+	if b.landingPoweredPhase() || b.phase == BoosterCatchMissed {
+		b.prepareLandingActuatorCommand(navSensed)
+	}
 
 	targetQ, target := b.landingTarget(navSensed, dt)
 	throttle := b.throttleCommand(navSensed, dt)
+	b.updateCoastLateralGuidance(navSensed)
 
 	b.propulsion.Update(dt, throttle, PropulsionEnvironment{
 		Overrides:       overrides,
@@ -2623,12 +3961,14 @@ func (b *Booster) Step(dt float64, elapsed float64, wind env.WindModel, densityF
 		AngularAcceleration: b.prevAngularAccel,
 		Gravity:             physics.GravityMagnitudeAtAltitude(nav.Altitude),
 	})
+	b.observeLowThrottleThrust(nav, dt)
 
 	// Автопилот считает ошибку по ПОКАЗАНИЮ гироскопа, а не по истинной
 	// ориентации и угловой скорости — тот же приём, что у корабля (см.
 	// simulation.go, где SensedOrientation/SensedOmega присваиваются перед
 	// вызовом Update). Интегрирование самой истинной ориентации и Omega
 	// по угловому ускорению это не затрагивает.
+	prevOrientation := b.attitude.Orientation
 	b.attitude.SensedOrientation = b.sensedOrientation
 	b.attitude.SensedOmega = b.sensedOmega
 	b.attitude.HasSensedOmega = true
@@ -2645,10 +3985,14 @@ func (b *Booster) Step(dt float64, elapsed float64, wind env.WindModel, densityF
 		b.maybeStartPlantShadow()
 		b.advancePlantShadow(dt)
 	}
+	b.logTerminalGuidance(navSensed)
+	b.logFinalDivertGuidance(navSensed)
+	b.logCoastLateralApproach(navSensed)
+	b.recordCoastAttitude()
+	b.recordCoastCommandedDir()
 
 	thrustDir := b.attitude.ThrustDirection()
 	bodyAxis := b.attitude.Orientation.Rotate(physics.Vec3{X: 1})
-	radius := b.Config.Diameter / 2
 
 	// Решётчатые рули только что отработали момент (b.updateAttitude выше,
 	// через SurfaceSet.UpdateTorque) — та же физическая сила, из которой
@@ -2667,10 +4011,10 @@ func (b *Booster) Step(dt float64, elapsed float64, wind env.WindModel, densityF
 		Thrust:        b.propulsion.TotalThrust,
 		ThrustDir:     thrustDir,
 		MassFlow:      b.propulsion.TotalFuelFlow + b.propulsion.TotalOxFlow,
-		Area:          math.Pi * radius * radius,
+		Area:          b.aeroFrontalArea(machNumber(nav.AirRelativeVelocity.Norm(), atm.SoundSpeed)),
 		Wind:          windVel,
 		DensityFactor: densityFactor,
-		SideArea:      b.Config.FirstStageLength * b.Config.Diameter,
+		SideArea:      b.aeroSideArea(),
 		AngleOfAttack: b.bodyAngleOfAttack(nav.AirRelativeVelocity),
 		// Продольная ось — чтобы аэродинамическая сила имела физическое
 		// направление и у ступени появилась поперечная сила
@@ -2708,7 +4052,7 @@ func (b *Booster) Step(dt float64, elapsed float64, wind env.WindModel, densityF
 	// проверки касания: башня стоит выше воды, и момент истины наступает
 	// раньше, чем полёт заканчивается.
 	b.updateTowerArms(prevState, prevElapsed, dt)
-	b.updateCatch(prevState, prevElapsed)
+	b.updateCatch(prevState, prevOrientation, prevElapsed)
 
 	b.checkSplashdown()
 	b.checkStructuralFailure()
@@ -2805,137 +4149,26 @@ func (b *Booster) updatePhase(nav orbit.NavState, dt float64) {
 			// ступень в старом направлении. 33→13→5 начинается после переворота.
 			b.setBoostbackEngineGroup(boosterBoostbackCore)
 		} else {
+			if !b.boostbackVerticalTrimActive {
+				if b.propulsion.Commissioned == boosterBoostbackTrim {
+					b.boostbackVerticalTrimActive = true
+				} else if miss, _, ok := b.boostbackHandoverErrors(nav); ok {
+					rawAlong := -miss.Dot(b.boostbackReturnDirection(nav))
+					impactAfterSlew, _, slewOK := b.predictImpactAfterSlew(nav)
+					if rawAlong <= 0 || (slewOK && impactAfterSlew <= 0) {
+						b.boostbackVerticalTrimActive = true
+					}
+				}
+			}
 			b.updateBoostbackEngineGroup(nav, dt)
 		}
 		b.logBoostbackTrace(nav)
 
-		// Stage 4.11, п.8 (пересмотрено Stage 4.15): shutdown criterion — по
-		// тренду ТЕКУЩЕЙ горизонтальной ошибки положения
-		// (landingHorizontalPositionError), а не по пересечению нуля
-		// горизонтальной скорости (Stage ≤4.10, "промежуточная архитектура"
-		// по формулировке задания). Пока коррекция ЕЩЁ уменьшает
-		// расстояние до цели — гореть целесообразно; как только оно
-		// начинает расти (корпус уже пролетел мимо цели, а не подлетает к
-		// ней) — продолжать значит переусердствовать.
-		//
-		// Раньше (Stage 4.11-4.14) здесь стоял прогнозируемый БАЛЛИСТИЧЕСКИЙ
-		// промах (landingPredictedImpact: "если прекратить тягу прямо
-		// сейчас, куда унесёт по инерции") — уместно для guidance, целившей
-		// именно в эту прогнозную точку (см. историю ≤Stage 4.14). Stage
-		// 4.15 сменила сам закон наведения на профиль торможения
-		// (boostbackAccelCommand: скорость, СОРАЗМЕРНАЯ оставшемуся
-		// расстоянию, а не "разогнаться так, чтобы баллистика сама донесла
-		// до цели") — и прогнозируемая точка падения при такой, нарочно
-		// умеренной, скорости почти всегда "уходит мимо" цели (тело ещё
-		// высоко, баллистика без дальнейшей тяги унесла бы его дальше, чем
-		// целится ТЕКУЩИЙ, ещё не завершённый манёвр) — старый критерий
-		// поэтому останавливал разворотный импульс сильно раньше, чем он
-		// реально исчерпал топливо, даже когда фактическое расстояние до
-		// цели ещё уверенно сокращалось. Текущая ошибка положения не имеет
-		// этого искажения: она растёт ровно тогда, когда корпус физически
-		// начинает удаляться от цели, а не когда это "предсказывает"
-		// гипотетическая баллистика.
-		//
-		// Диагностика (Stage 4.11, зафиксировано числами) нашла: сразу
-		// после отделения корпус ещё физически не довернулся к новой
-		// цели (унаследованная со связки ориентация — см. NewBooster,
-		// комментарий у stackOrientation) — тяга первые секунды продолжает
-		// уходить в СТАРОМ направлении (измерено: cos угла между
-		// ThrustDirection и boostbackCommandedDir ≈ −0.6, то есть камеры
-		// толкают почти НАВСТРЕЧУ требуемой коррекции), и прогнозируемый
-		// промах в эту переходную секунду естественно растёт — это не
-		// "коррекция уже не помогает", а "коррекция ещё не приложена". Без
-		// этого гейта детектор тренда останавливал манёвр почти мгновенно
-		// (< 1 с после отделения), ещё до всякого реального разворота.
-		// Отсюда — trendGate: тренд оценивается, только когда тяга УЖЕ
-		// направлена преимущественно в сторону коррекции (cmdAlign>0, не
-		// magic distance — чисто знак, "помогает или мешает"), а не с
-		// первого такта. Дебаунс (boostbackMissWorsening) поверх этого —
-		// та же защита от одиночного шумного такта, что landingGroupDwell.
-		// Stage 4.15: сравнение — с СЫРЫМ (не сглаженным motion-profile'ем)
-		// направлением коррекции (boostbackNaturalDir), а не с
-		// b.boostbackCommandedDir: тот теперь сам — reference корпуса,
-		// нарочно совпадающий с ТЕКУЩЕЙ ориентацией в момент инициализации
-		// (см. boostbackTarget) и потому тождественно "выровненный" с
-		// текущей тягой всегда, независимо от того, помогает ли она в
-		// действительности — сравнение против него сделало бы trendGate
-		// бесполезным именно тогда, когда он нужнее всего (первые такты
-		// после отделения).
-		// Критерий останова — по САМОЙ ЗАДАЧЕ наведения: импульс окончен,
-		// когда оставшаяся поправка скорости (boostbackVelocityToGain)
-		// меньше той, которую ещё можно приложить точно.
-		//
-		// «Точно» здесь — не оценка на глаз: нижний предел дросселирования
-		// терминальной группы камер задаёт минимальное приращение скорости
-		// за одну постоянную времени отклика тяги. Просить меньше нельзя —
-		// двигательная установка всё равно выдаст этот минимум (уставка
-		// ниже предела не гасит камеру, а прижимается к нему), и остаток
-		// уйдёт в перелёт. То есть дальше жечь не «почти незачем», а
-		// физически некуда.
-		//
-		// Раньше здесь стоял детектор ТРЕНДА прогнозируемого промаха
-		// («промах перестал уменьшаться — выключаем»), с гейтом по
-		// выравниванию тяги. Он не сработал ни разу: в момент, когда промах
-		// проходит через ноль, направление коррекции меняется на
-		// противоположное, корпус ещё не успел развернуться, выравнивание
-		// становится отрицательным — и гейт, задуманный как защита от
-		// ложного срабатывания в первые секунды после отделения, ровно в
-		// нужный момент отключал детектор. Импульс продолжался до упора по
-		// плановому времени и уходил в перелёт (измерено: промах 18 км в
-		// момент пересечения, 151 км через двадцать секунд).
-		shutdownByMiss := false
-		if dv, ok := b.boostbackHorizontalVelocityToGain(nav); ok &&
-			b.propulsion.Commissioned == boosterBoostbackTrim {
-			// Команда на выключение подаётся НЕ когда остаток мал, а когда
-			// его доберёт сам хвост выключения.
-			//
-			// Прежний критерий сравнивал остаточную потребную коррекцию с
-			// минимальным импульсом тяги («меньше — гасить нечем») и молча
-			// считал, что после команды скорость больше не меняется. Она
-			// меняется, и сильно. Замерено на зерне 1, шаг такта:
-			//
-			//	T+152.70  прогноз промаха  149 м  ← настоящее попадание
-			//	T+152.90  прогноз промаха 1242 м  ← команда на отсечку
-			//	T+153.20  прогноз промаха 1841 м  ← камеры погасли
-			//
-			// Тринадцать камер на минимальном газе — это 19 МН на 300 т, и
-			// прогнозируемая точка падения уезжает на 650 м за КАЖДЫЙ такт
-			// горения. Пока критерий смотрит на «сейчас», а исполнение
-			// занимает решение плюс хвост, промах обязан быть порядка того,
-			// что выдаётся за это время, — то есть километры.
-			//
-			// Теперь сравнение идёт с тем, что ещё будет выдано
-			// (boostbackCutoffDeltaV), и команда опережает цель ровно на
-			// эту величину.
-			if dv.Norm() <= b.boostbackCutoffDeltaV(nav) {
-				shutdownByMiss = true
-			}
-		}
+		shutdownByGuidance := b.propulsion.Commissioned == boosterBoostbackTrim &&
+			b.shouldEndBoostback(nav, dt)
 
-		// apoapsisOK — гейт поверх shutdownByMiss: горизонтальный критерий
-		// ничего не знает про апоцентр (см. boostbackVerticalAccelCommand),
-		// и без этой проверки выключил бы импульс по горизонтальному тренду
-		// даже тогда, когда вертикальная скорость всё ещё требует правки.
-		// Если разворот уже пройден (vert<=0) или цель не задана — нечего
-		// проверять, гейт открыт.
-		apoapsisOK := true
-		if target := b.Config.BoosterTargetApoapsis; target > 0 {
-			if vert := nav.Velocity.Dot(nav.Frame.Up); vert > 0 {
-				el := physics.ElementsFromState(nav.Position, nav.Velocity, b.elapsed)
-				apoapsisOK = !el.Elliptical || el.ApoapsisAltitude <= target
-			}
-		}
-
-		// Плановое время манёвра истекло (см. boostbackTotalDuration) —
-		// конечная пятёрка не держится до кинематической сходимости,
-		// сколько бы это ни заняло, а гасится по тому же плану, что и
-		// переходы 33→13→5 выше (тепловой/структурный бюджет, не мгновенная
-		// кинематика). Без этого условия тройка тянула манёвр до 130+с на
-		// одной лишь себе (что реальный Super Heavy не делает).
-		// Плановая продолжительность отсчитывается от НАЧАЛА ПРОДУКТИВНОГО
-		// участка, а не от отделения: тридцать секунд — это бюджет самого
-		// импульса (см. boostbackTotalDuration), а не «тридцать секунд с
-		// момента расхождения, сколько бы из них ни ушло на разворот».
+		// The hard burn limit starts when thrust is aligned after separation,
+		// so the preceding flip does not count against the burn budget.
 		timeUp := false
 		if !math.IsNaN(b.boostbackBurnStart) {
 			timeUp = b.elapsed-b.boostbackBurnStart >= boostbackTotalDuration
@@ -2946,7 +4179,7 @@ func (b *Booster) updatePhase(nav orbit.NavState, dt float64) {
 		// корабль (shouldMECO, flight_phases.go). Настоящего расходомера,
 		// знающего массу точно, на борту нет.
 		reserve := boosterFuelReserveFraction * b.Config.FirstStage.FuelReserve
-		if (shutdownByMiss && apoapsisOK) || timeUp || b.sensedFuelMass <= reserve {
+		if shutdownByGuidance || timeUp || b.sensedFuelMass <= reserve {
 			b.phase = BoosterCoast
 			// Coast — баллистика без тяги: все камеры глушатся, посадочный
 			// импульс начнётся не продолжением их работы, а отдельным
@@ -2967,6 +4200,7 @@ func (b *Booster) updatePhase(nav orbit.NavState, dt float64) {
 	case BoosterCoast:
 		b.updateLandingPlan(nav)
 		if b.gfoldIgnitionReady(nav) {
+			b.logIgnitionPredictorValidation(nav)
 			b.phase = BoosterLandingBurn
 			b.landingBurnStartAltitude = nav.Altitude
 			b.attitude.Config.Bandwidth = 1.0
@@ -3017,14 +4251,36 @@ func (b *Booster) updatePhase(nav orbit.NavState, dt float64) {
 			b.updateLandingGuidance(nav, dt)
 		}
 
-	case BoosterLandingBurn:
+	case BoosterLandingBurn, BoosterFinalDivert:
 		b.updateLandingPlan(nav)
 		b.updateLandingAbort(nav)
 		// Наведение считается РАНЬШЕ выбора группы камер: группа
 		// выбирается по требуемой тяге, а требуемую тягу как раз и даёт
 		// наведение (см. updateLandingGuidance).
 		b.updateLandingGuidance(nav, dt)
+		b.enterCaptureApproach(nav)
+		b.updateCaptureAbort(nav)
+		if b.phase == BoosterCatchMissed {
+			b.updateMissedCaptureEngines(nav, dt)
+			break
+		}
+		prevCommissioned := b.propulsion.Commissioned
 		b.updateLandingEngineGroup(nav, dt)
+		if b.propulsion.Commissioned != prevCommissioned {
+			b.updateLandingGuidance(nav, dt)
+		}
+		b.updateCaptureRecoveryAlignment(nav)
+		if b.phase == BoosterLandingBurn {
+			// Гейт необратим (см. updateFinalDivertGate) и проверяется
+			// только пока фаза ещё LandingBurn — после переключения в
+			// FinalDivert проверять уже нечего.
+			b.updateFinalDivertGate(nav)
+			b.enterCaptureApproach(nav)
+			b.updateCaptureAbort(nav)
+		}
+
+	case BoosterCatchMissed:
+		b.updateMissedCaptureEngines(nav, dt)
 	}
 }
 
@@ -3063,7 +4319,7 @@ func (b *Booster) updatePhase(nav orbit.NavState, dt float64) {
 // сто восемьдесят градусов от ничтожного возмущения.
 func (b *Booster) landingTarget(nav orbit.NavState, dt float64) (physics.Quaternion, physics.Attitude) {
 	switch b.phase {
-	case BoosterLandingBurn:
+	case BoosterLandingBurn, BoosterFinalDivert, BoosterCatchMissed:
 		return b.landingBurnTarget(nav, dt)
 	case BoosterBoostback:
 		return b.boostbackTarget(nav, dt)
@@ -3077,6 +4333,36 @@ func (b *Booster) landingTarget(nav orbit.NavState, dt float64) (physics.Quatern
 func (b *Booster) aim(frame physics.LocalFrame, dir physics.Vec3) (physics.Quaternion, physics.Attitude) {
 	if b.commandedRight == (physics.Vec3{}) {
 		b.commandedRight = b.attitude.Orientation.Rotate(physics.Vec3{Y: 1})
+	}
+
+	// Разворот по крену под азимут рук башни Mechazilla на возврате:
+	// ось +Y корпуса (третий решётчатый руль fin_2, 90°) плавно выставляется
+	// наружу вдоль +tower.along (в сторону от фермы), благодаря чему пара
+	// противоположных силовых рулей/цапф fin_1 (0°, +Z) и fin_3 (180°, −Z)
+	// ложится строго поперёк створа (±tower.across) точно над двумя балками рук.
+	if (b.phase == BoosterCoast || b.landingPoweredPhase()) && b.abortReason == landingAbortNone &&
+		b.tower.along != (physics.Vec3{}) && dir.Norm() > 1e-9 {
+		d := dir.Unit()
+		desiredRight := physics.ECEFToECI(b.tower.along, b.elapsed)
+		desiredRight = desiredRight.Sub(d.Scale(desiredRight.Dot(d)))
+		curRight := b.commandedRight.Sub(d.Scale(b.commandedRight.Dot(d)))
+		if desiredRight.Norm() > 1e-6 && curRight.Norm() > 1e-6 {
+			desiredRight = desiredRight.Unit()
+			curRight = curRight.Unit()
+			dot := physics.Clamp(curRight.Dot(desiredRight), -1, 1)
+			angle := math.Acos(dot)
+			const maxRollStep = 0.012 // ~14 °/с при dt=0.05 с — плавное доворачивание без рывка рулей
+			if angle <= maxRollStep {
+				b.commandedRight = desiredRight
+			} else if angle > 1e-6 {
+				axis := curRight.Cross(desiredRight)
+				if axis.Norm() > 1e-9 {
+					k := axis.Unit()
+					c, s := math.Cos(maxRollStep), math.Sin(maxRollStep)
+					b.commandedRight = curRight.Scale(c).Add(k.Cross(curRight).Scale(s))
+				}
+			}
+		}
 	}
 
 	q, right := physics.AimBasis(dir, b.commandedRight)
@@ -3100,7 +4386,7 @@ func (b *Booster) landingDirectionFloor(nav orbit.NavState) float64 {
 	}
 	perEngine := vehicle.ThrustAtAltitude(b.Config.FirstStage,
 		physics.Atmosphere(nav.Altitude).Pressure)
-	return landingDirectionFloorFraction * perEngine * float64(n) * b.minThrottle()
+	return landingDirectionFloorFraction * perEngine * float64(n) * b.minimumPhysicalThrustFraction()
 }
 
 // landingBurnTarget — п.3,10,14-18 Stage 4.4: цель ориентации посадочного
@@ -3387,7 +4673,17 @@ func (b *Booster) reorientAngularAccel() float64 {
 }
 
 func (b *Booster) landingBurnTarget(nav orbit.NavState, dt float64) (physics.Quaternion, physics.Attitude) {
-	desired, saturated, marginLimited, margin := b.landingAuthorityConstrainedThrust(nav)
+	var desired physics.Vec3
+	var saturated, marginLimited bool
+	var margin float64
+	if b.landingActuatorReady {
+		desired = b.landingActuatorCommand
+		saturated = b.landingActuatorSaturated
+		marginLimited = b.landingActuatorMarginLimited
+		margin = b.landingActuatorMargin
+	} else {
+		desired, saturated, marginLimited, margin = b.landingAuthorityConstrainedThrust(nav)
+	}
 	b.landingDesiredThrustLast = desired
 	b.landingGuidanceSaturatedLast = saturated
 	b.landingMarginLimitedLast = marginLimited
@@ -3408,18 +4704,49 @@ func (b *Booster) landingBurnTarget(nav orbit.NavState, dt float64) (physics.Qua
 	// направление, когда величина ничего не говорит.
 	natural := desired
 	switch n := natural.Norm(); {
+	case b.phase == BoosterCatchMissed:
+		natural = nav.Frame.Up
 	case n > b.landingDirectionFloor(nav):
 		natural = natural.Scale(1 / n)
 	default:
-		if v := nav.GroundRelativeVelocity; v.Norm() > 1 {
+		if v := nav.GroundRelativeVelocity; v.Norm() > 1 && b.catchAltitude(nav.Altitude) > 150.0 {
 			natural = v.Scale(-1 / v.Norm())
 		} else {
 			natural = nav.Frame.Up
 		}
 	}
 
-	if b.landingCommandedDir == (physics.Vec3{}) {
+	if b.captureApproachActive() {
+		if b.attitude.Config.Bandwidth != 1.05 || b.attitude.Config.Damping < 1.30 {
+			b.attitude.Config.Bandwidth = 1.05
+			b.attitude.Config.Damping = 1.30
+		}
+		if b.landingCommandedDir == (physics.Vec3{}) {
+			b.landingCommandedDir = natural
+		} else {
+			cur := b.landingCommandedDir.Unit()
+			rem := math.Acos(physics.Clamp(cur.Dot(natural), -1, 1))
+			maxStep := 11.0 * physics.DegToRad * dt
+			if rem <= maxStep {
+				b.landingCommandedDir = natural
+			} else if axis := cur.Cross(natural); axis.Norm() > 1e-9 {
+				b.landingCommandedDir = physics.QuaternionFromAxisAngle(axis, maxStep).Rotate(cur)
+			}
+		}
+		b.landingCommandedRate = 0
+		b.landingAngularStoppingMarginLast = 0
+		return b.aim(nav.Frame, b.landingCommandedDir)
+	}
+
+	bypassRateLimiter := !b.gfoldCommandUsable() && b.towerLink && b.abortReason == landingAbortNone &&
+		b.catchAltitude(nav.Altitude) < 120.0 && math.Abs(nav.RadialVelocity) < 25.0
+	if bypassRateLimiter && b.attitude.Config.Bandwidth < 0.95 {
+		b.attitude.Config.Bandwidth = 0.95
+		b.attitude.Config.Damping = 1.30
+	}
+	if bypassRateLimiter || b.landingCommandedDir == (physics.Vec3{}) {
 		b.landingCommandedDir = natural
+		b.landingCommandedRate = 0
 		b.landingAngularStoppingMarginLast = 0
 		return b.aim(nav.Frame, natural)
 	}
@@ -3482,8 +4809,8 @@ func (b *Booster) landingBurnTarget(nav orbit.NavState, dt float64) (physics.Qua
 // превращаться в тормоз), опрокидывающий момент растёт как sin²α, а власть
 // рулей падает.
 const (
-	// boosterCoastMaxOffset — предел отклонения от tail-first, град.
-	boosterCoastMaxOffset = 15.0
+	// boosterCoastMaxOffset — предел отклонения от tail-first на атмосферном входе, град (~20° для Super Heavy).
+	boosterCoastMaxOffset = 20.0
 
 	// boosterCoastNominalOffset — типичная рабочая величина, град.
 	boosterCoastNominalOffset = 10.0
@@ -3537,7 +4864,7 @@ const coastReorientMinAlpha = 1e-5
 func (b *Booster) coastAvailableTorque(nav orbit.NavState, mach float64) float64 {
 	fins := 0.0
 	if b.attitude.Surfaces != nil && b.attitude.Surfaces.Count() > 0 {
-		airBody := b.attitude.Orientation.RotateInverse(nav.AirRelativeVelocity)
+		airBody := physics.Vec3{X: -nav.AirRelativeVelocity.Norm()}
 		comFromNose := b.centerOfMassFraction() * b.Config.FirstStageLength
 		fins = b.attitude.Surfaces.PitchAuthority(airBody, nav.DynamicPressure, mach, comFromNose)
 	}
@@ -3567,10 +4894,14 @@ func (b *Booster) coastAvailableTorque(nav orbit.NavState, mach float64) float64
 // случай» значит тратить устойчивость и добавлять нагрузку без причины.
 func (b *Booster) boosterCoastAoAOffset(nav orbit.NavState, retrograde physics.Attitude, mach float64) float64 {
 	cap := b.coastOffsetAuthority(nav, retrograde, mach)
-	if cap <= 0 {
+	zeroDeg := b.coastZeroLiftOffsetDeg(mach)
+	if cap <= zeroDeg+0.5 {
 		return 0
 	}
 	need := b.coastOffsetDemand(nav, mach)
+	if need <= 0 {
+		return 0
+	}
 	if need > cap {
 		return cap
 	}
@@ -3611,53 +4942,75 @@ func (b *Booster) coastOffsetAuthority(nav orbit.NavState, retrograde physics.At
 // работает на смещение её составляющая поперёк скорости. Приравнивая её к
 // потребному ускорению 2·x/t², получаем угол напрямую — без подобранного
 // коэффициента усиления.
+func (b *Booster) coastZeroLiftOffsetDeg(mach float64) float64 {
+	cd := physics.EngineFirstDragCoefficient(mach)
+	frontal := b.aeroFrontalArea(mach)
+	side := b.aeroSideArea()
+	if side <= 0 || physics.CrossflowDragCoefficient <= 0 {
+		return 0
+	}
+	return math.Atan((cd*frontal)/(physics.CrossflowDragCoefficient*side)) * physics.RadToDeg
+}
+
+func (b *Booster) coastOpposingLateralAccel(dynamicPressure, mach, mass, offsetDeg float64) float64 {
+	if dynamicPressure <= 0 || mass <= 0 || offsetDeg <= 0 {
+		return 0
+	}
+	beta := offsetDeg * physics.DegToRad
+	sinB, cosB := math.Sincos(beta)
+	cd := physics.AxialDragCoefficient(mach, physics.OrientationFromAngleOfAttack(180-offsetDeg))
+	opposingArea := sinB * cosB * (physics.CrossflowDragCoefficient*b.aeroSideArea()*sinB - cd*b.aeroFrontalArea(mach)*cosB)
+	return dynamicPressure * opposingArea / mass
+}
+
 func (b *Booster) coastOffsetDemand(nav orbit.NavState, mach float64) float64 {
 	if !b.plan.Valid || nav.DynamicPressure <= 0 {
 		return 0
 	}
 	miss := b.plan.PredictedMiss
-	if !(miss > 0) {
+	if !(miss >= 25.0) {
 		return 0
 	}
-	// Время до падения берётся из ТОГО ЖЕ прогноза, что дал промах.
-	//
-	// Прежде здесь стояла оценка «остаток высоты делить на текущее
-	// снижение». Она занижает время тем сильнее, чем плотнее воздух: в
-	// плотных слоях ступень тормозится вдвое и падает заметно дольше, чем
-	// по текущей скорости выходит. А промах переводится в ускорение как
-	// 2·x/t², то есть занижение времени входит В КВАДРАТЕ: запрос
-	// раздувается в разы, упирается в режимный предел отклонения и держится
-	// там весь спуск — позиционная поправка без демпфирования, которая
-	// обязана перерегулировать.
 	t := b.plan.MissTime
 	if !(t > 0) {
 		return 0
 	}
 	mass := b.dryMass() + b.sensedFuelMass
-	side := b.Config.FirstStageLength * b.Config.Diameter
-	scale := nav.DynamicPressure * physics.CrossflowDragCoefficient * side
-	if scale <= 0 || mass <= 0 {
+	if mass <= 0 {
 		return 0
 	}
 
-	// To arrive with zero lateral velocity the correction has to accelerate
-	// for roughly half the remaining time and brake for the other half. The
-	// resulting bang-bang displacement is a*t²/4. The previous 2*x/t² was
-	// the one-sided constant-acceleration solution and necessarily arrived
-	// with residual lateral speed.
-	need := 4 * miss / (t * t)
-	sin2 := need * mass / scale
-	if sin2 <= 0 {
+	// Замкнутый закон нулевого промаха (ZEM): прогнозируемый промах miss уже
+	// включает снос текущей скоростью за оставшееся время t, поэтому постоянное
+	// поперечное ускорение смещает точку прихода на ½·a·t², откуда a = 2·miss/t².
+	// Угол решается по точной поперечной проекции physics.BodyAeroForce (выше угла
+	// смены знака донного давления coastZeroLiftOffsetDeg), чтобы исключить работу
+	// в зоне обратного капсульного качества на малых углах (<~11°).
+	need := 2 * miss / (t * t)
+	if need < 0.15 {
 		return 0
 	}
-	if sin2 >= 1 {
+	zeroDeg := b.coastZeroLiftOffsetDeg(mach)
+	if zeroDeg >= boosterCoastMaxOffset {
+		return 0
+	}
+	maxAccel := b.coastOpposingLateralAccel(nav.DynamicPressure, mach, mass, boosterCoastMaxOffset)
+	if maxAccel <= 0 {
+		return 0
+	}
+	if need >= maxAccel {
 		return boosterCoastMaxOffset
 	}
-	offset := math.Asin(math.Sqrt(sin2)) * physics.RadToDeg
-	if offset > boosterCoastMaxOffset {
-		return boosterCoastMaxOffset
+	lo, hi := zeroDeg, boosterCoastMaxOffset
+	for i := 0; i < 16; i++ {
+		mid := 0.5 * (lo + hi)
+		if b.coastOpposingLateralAccel(nav.DynamicPressure, mach, mass, mid) < need {
+			lo = mid
+		} else {
+			hi = mid
+		}
 	}
-	return offset
+	return hi
 }
 
 // coastLeanDir — единичное направление, в которое отклоняется НОС корпуса,
@@ -3801,8 +5154,11 @@ func (b *Booster) boosterCoastTarget(nav orbit.NavState, dt float64) (physics.Qu
 	// open-loop impact walk hundreds of metres before ignition.
 	b.coastLeanAuthority = b.coastOffsetAuthority(nav, target, mach)
 	b.coastLeanDemand = b.coastOffsetDemand(nav, mach)
-	natural, b.coastLeanApplied = b.coastLeanedDir(nav, natural,
-		math.Min(b.coastLeanAuthority, b.coastLeanDemand))
+	appliedLean := 0.0
+	if b.coastLeanDemand > 0 && b.coastLeanAuthority > b.coastZeroLiftOffsetDeg(mach)+0.5 {
+		appliedLean = math.Min(b.coastLeanAuthority, b.coastLeanDemand)
+	}
+	natural, b.coastLeanApplied = b.coastLeanedDir(nav, natural, appliedLean)
 
 	if b.coastCommandedDir == (physics.Vec3{}) {
 		// Ещё не инициализирован (защита; updatePhase всегда успевает
@@ -3882,44 +5238,30 @@ func (b *Booster) boosterCoastTarget(nav orbit.NavState, dt float64) (physics.Qu
 // на разворотном импульсе, то есть ДО Coast, куда этот остаточный спин
 // затем переносился почти без демпфирования (в разрежённых слоях управлять
 // нечем) и мешал всему последующему участку вплоть до посадочного импульса.
-// boostbackHandoverErrors возвращает два краевых условия в зоне
-// связи башни: промах по позиции и остаточную горизонтальную
-// скорость. Один прогноз кэшируется на физический такт и используется
-// наведением, выбором группы, газом и отсечкой.
-func (b *Booster) boostbackHandoverErrors(nav orbit.NavState) (miss, velocity physics.Vec3,
+// boostbackHandoverErrors projects the lateral miss at the tower-link
+// altitude. Guidance and engine group selection share this forecast for the
+// current flight tick.
+func (b *Booster) boostbackHandoverErrors(nav orbit.NavState) (miss physics.Vec3,
 	flightTime float64, ok bool,
 ) {
 	if b.boostbackPredictionAt == b.elapsed {
-		return b.boostbackPredictionMiss, b.boostbackPredictionVelocity,
-			b.boostbackPredictionTime, b.boostbackPredictionOK
+		return b.boostbackPredictionMiss, b.boostbackPredictionTime, b.boostbackPredictionOK
 	}
 	b.boostbackPredictionAt = b.elapsed
 
-	intercept, found := b.predictCoastIntercept(nav, towerLinkAltitude, 0,
-		b.ignitionAlignDelay(nav))
+	forecast := nav
+	if vGain := b.boostbackVerticalVelocityToGain(nav); vGain != 0 {
+		forecast.Velocity = nav.Velocity.Add(nav.Frame.Up.Scale(vGain))
+	}
+	miss, flightTime, found := b.boostbackHandoverForecast(forecast, b.elapsed, b.ignitionAlignDelay(nav))
 	if !found {
 		b.boostbackPredictionOK = false
-		return physics.Vec3{}, physics.Vec3{}, 0, false
+		return physics.Vec3{}, 0, false
 	}
-	targetGeo := b.landingGroundAimPoint()
-	targetGeo.Altitude = towerLinkAltitude
-	target := physics.GeodeticToECEF(targetGeo)
-	futureTime := b.elapsed + intercept.FlightTime
-	delta := physics.ECIToECEF(intercept.Position, futureTime).Sub(target)
-	local := physics.NewLocalFrame(target)
-	east, north, _ := local.Decompose(delta)
-	miss = nav.Frame.East.Scale(east).Add(nav.Frame.North.Scale(north))
-
-	groundVelocity := intercept.Velocity.Sub(physics.CorotatingVelocity(intercept.Position))
-	groundECEF := physics.ECIToECEF(groundVelocity, futureTime)
-	ve, vn, _ := local.Decompose(groundECEF)
-	velocity = nav.Frame.East.Scale(ve).Add(nav.Frame.North.Scale(vn))
-
 	b.boostbackPredictionMiss = miss
-	b.boostbackPredictionVelocity = velocity
-	b.boostbackPredictionTime = intercept.FlightTime
+	b.boostbackPredictionTime = flightTime
 	b.boostbackPredictionOK = true
-	return miss, velocity, intercept.FlightTime, true
+	return miss, flightTime, true
 }
 
 // boostbackNaturalDir — тот же трёхмерный вектор, по которому затем
@@ -4073,43 +5415,46 @@ func (b *Booster) boostbackReturnDirection(nav orbit.NavState) physics.Vec3 {
 	return dir.Unit()
 }
 
+const boostbackSteeringLimit = 22 * physics.DegToRad
+
 // boostbackHorizontalVelocityToGain converts the shared coast prediction into
-// an impulsive correction. Its tower-directed component may only decrease to
-// zero. A negative component means the predicted coast has crossed the target;
-// reversing it caused the large S-turn visible in the previous telemetry.
-// Crossrange correction for wind remains available inside a 15-degree cone.
+// an impulsive correction. During the main burn its tower-directed component
+// stops at zero, because reversing the thrust direction for an overshoot
+// caused a large S-turn.
+// While trimming the apogee, the engines are already turning toward local
+// down. A correction in either horizontal direction fits within a small
+// tilt around that axis, without commanding a separate reversal.
 func (b *Booster) boostbackHorizontalVelocityToGain(nav orbit.NavState) (physics.Vec3, bool) {
-	miss, _, flightTime, ok := b.boostbackHandoverErrors(nav)
+	miss, flightTime, ok := b.boostbackHandoverErrors(nav)
 	if !ok || flightTime <= 1 {
 		return physics.Vec3{}, false
 	}
 
 	raw := miss.Scale(-1 / flightTime)
+	if b.propulsion.Commissioned == boosterBoostbackTrim || b.boostbackVerticalTrimActive {
+		verticalAccel := math.Abs(b.boostbackVerticalVelocityToGain(nav)) / boostbackVerticalTrimResponse
+		if verticalAccel > 1e-3 {
+			limit := verticalAccel * math.Tan(boostbackSteeringLimit) * throttleFilterTime
+			if n := raw.Norm(); n > limit {
+				raw = raw.Scale(limit / n)
+			}
+			return raw, true
+		}
+	}
+
 	returnDir := b.boostbackReturnDirection(nav)
 	along := raw.Dot(returnDir)
-
-	// Actuator-lag lookahead: only meaningful once the burn is actually
-	// underway (pre-alignment "along" is a much larger, different-purpose
-	// correction — see boostbackNaturalDir/hotStageFlipKick). If the raw,
-	// un-anticipated along still looks positive, check whether the slew
-	// guidance is about to command — reorienting to pure vertical, which
-	// takes several seconds at the gated throttle — would by itself carry
-	// the impact point past the target before the body even finishes
-	// turning. If so, there is nothing to gain by waiting for the real
-	// along to cross zero on its own: the slew's own lag will add exactly
-	// that overshoot. See booster_slew_predict.go.
+	cross := raw.Sub(returnDir.Scale(along))
 	if along > 0 && !math.IsNaN(b.boostbackBurnStart) {
-		if impactAfterSlew, _, ok := b.predictImpactAfterSlew(nav); ok && impactAfterSlew <= 0 {
-			along = 0
+		if impactAfterSlew, _, ok := b.predictImpactAfterSlew(nav); ok {
+			along = math.Min(along, math.Max(0, impactAfterSlew/flightTime))
 		}
 	}
 	if along <= 0 {
 		return physics.Vec3{}, true
 	}
 
-	cross := raw.Sub(returnDir.Scale(along))
-	const maxCrossAngle = 15 * physics.DegToRad
-	maxCross := along * math.Tan(maxCrossAngle)
+	maxCross := along * math.Tan(boostbackSteeringLimit)
 	if crossNorm := cross.Norm(); crossNorm > maxCross && crossNorm > 0 {
 		cross = cross.Scale(maxCross / crossNorm)
 	}
@@ -4137,9 +5482,15 @@ func (b *Booster) boostbackUnconstrainedAccelCommand(nav orbit.NavState) physics
 	// коротком бюджете конечной пятёрки камер выедал ВЕСЬ бюджет и оставлял
 	// горизонтальному нулю — измеренный результат: промах на приводнении
 	// 18.8 км при остатке топлива 192 т (тяги хватало бы на оба канала).
-	vertical := nav.Frame.Up.Scale(b.boostbackVerticalAccelCommand(nav))
+	vertical := b.boostbackVerticalAccelCommand(nav)
 	horizontal := b.boostbackHorizontalAccelCommand(nav)
-	return horizontal.Add(vertical)
+	if b.propulsion.Commissioned == boosterBoostbackTrim || b.boostbackVerticalTrimActive {
+		// Retain the trim cone after the apogee error has reached zero.
+		// A residual translation must not command a turn to the horizon
+		// immediately before the engines shut down.
+		vertical = math.Min(vertical, -horizontal.Norm()/math.Tan(boostbackSteeringLimit))
+	}
+	return horizontal.Add(nav.Frame.Up.Scale(vertical))
 }
 
 func (b *Booster) boostbackAccelCommand(nav orbit.NavState) physics.Vec3 {
@@ -4149,18 +5500,6 @@ func (b *Booster) boostbackAccelCommand(nav orbit.NavState) physics.Vec3 {
 		return command.Scale(available / need)
 	}
 	return command
-}
-
-// boostbackVelocityToGain переводит остаточную связанную команду в эквивалентный
-// импульс за одну постоянную времени двигательной установки. По нему конечная
-// пятёрка опережает отсечку на физический хвост выключения камер.
-func (b *Booster) boostbackVelocityToGain(nav orbit.NavState) (physics.Vec3, bool) {
-	horizontal, ok := b.boostbackHorizontalVelocityToGain(nav)
-	if !ok {
-		return physics.Vec3{}, false
-	}
-	vertical := nav.Frame.Up.Scale(b.boostbackVerticalVelocityToGain(nav))
-	return horizontal.Add(vertical), true
 }
 
 // boostbackVerticalVelocityToGain возвращает требуемую ВЕРТИКАЛЬНУЮ
@@ -4271,20 +5610,17 @@ func (b *Booster) boostbackVerticalVelocityToGain(nav orbit.NavState) float64 {
 // поправку — ровно тот отвесный удар, ради которого и завели растянутое
 // окно. У 13 и 5 камер располагаемая тяга сама ограничивает скорость
 // поправки, и forcing minimumResponse безопасен.
+const boostbackVerticalTrimResponse = 5.0
+
 func (b *Booster) boostbackVerticalAccelCommand(nav orbit.NavState) float64 {
-	remaining := boostbackTotalDuration
+	if b.propulsion.Commissioned == boosterBoostbackTrim {
+		return b.boostbackVerticalVelocityToGain(nav) / boostbackVerticalTrimResponse
+	}
+	remaining := boostbackApogeeHorizon
 	if !math.IsNaN(b.boostbackBurnStart) {
-		remaining = boostbackTotalDuration - (b.elapsed - b.boostbackBurnStart)
+		remaining = boostbackApogeeHorizon - (b.elapsed - b.boostbackBurnStart)
 	}
-	const minimumResponse = 5.0
-	remaining = math.Max(minimumResponse, remaining)
-
-	if b.propulsion.Commissioned < boosterBoostbackFull {
-		if dv, ok := b.boostbackHorizontalVelocityToGain(nav); !ok || dv.Norm() < 1e-6 {
-			remaining = minimumResponse
-		}
-	}
-
+	remaining = math.Max(boostbackVerticalTrimResponse, remaining)
 	return b.boostbackVerticalVelocityToGain(nav) / remaining
 }
 
@@ -4398,7 +5734,7 @@ func (b *Booster) throttleCommand(nav orbit.NavState, dt float64) float64 {
 	switch b.phase {
 	case BoosterBoostback:
 		return b.boostbackThrottle(nav)
-	case BoosterLandingBurn:
+	case BoosterLandingBurn, BoosterFinalDivert, BoosterCatchMissed:
 		raw := b.landingThrottle(nav)
 
 		// The engine model already moves gas-generator and propellant valves,
@@ -4437,26 +5773,51 @@ func (b *Booster) dragDecel(nav orbit.NavState) float64 {
 		return 0
 	}
 	mach := speed / physics.Atmosphere(nav.Altitude).SoundSpeed
-	radius := b.Config.Diameter / 2
 
 	// Та же формула, по которой сопротивление считает интегратор
 	// (physics.BodyDragArea): осевой коэффициент ПО ОРИЕНТАЦИИ корпуса плюс
-	// поперечный член по борту.
-	//
-	// Раньше здесь стоял коэффициент обтекаемого тела носом вперёд по одному
-	// миделю. Бустер же спускается ДВИГАТЕЛЯМИ ВПЕРЁД, а это тупой торец:
-	// его Cd на сверхзвуке около 1.8 против 0.35 у обтекаемого. Наведение
-	// недооценивало сопротивление в семь раз (0.8 м/с² против шести
-	// фактических при 25 кПа) — и, значит, считало высоту розжига
-	// посадочного импульса по аэродинамике, которой не существует.
+	// поперечный член по борту (с учётом обтекателей chines и раскрытых решёток).
 	aoa := b.bodyAngleOfAttack(nav.AirRelativeVelocity)
-	frontal := math.Pi * radius * radius
-	side := b.Config.FirstStageLength * b.Config.Diameter
+	frontal := b.aeroFrontalArea(mach)
+	side := b.aeroSideArea()
 
 	// Тормозит продольная доля силы: у отклонённого от tail-first корпуса
 	// часть её уходит вбок (physics.BodyAeroSplit).
 	axial, _ := physics.BodyAeroSplit(mach, aoa, frontal, side)
 	return nav.DynamicPressure * physics.BodyDragArea(mach, aoa, frontal, side) * axial / mass
+}
+
+// aeroFrontalArea возвращает эффективную осевую опорную площадь возвращаемого
+// бустера, м². Помимо цилиндрического миделя учитывает расширенную юбку
+// двигательного отсека с перфорированным кольцом горячего разделения и осевое
+// сопротивление трёх нескладываемых сотовых решётчатых рулей Super Heavy V3
+// (с трансзвуковым запиранием Кантровица). Включение рулей независимо от флага
+// Deployed принципиально: на реальном Super Heavy решётки не складываются на
+// выведении, а прогноз возврата во время Boostback обязан видеть ту же самую
+// аэродинамику входа, в которой ступень полетит на пассивном участке Coast.
+func (b *Booster) aeroFrontalArea(mach float64) float64 {
+	radius := b.Config.Diameter / 2
+	hull := math.Pi * radius * radius
+	area := hull * 1.38
+	if b.gridFins != nil && len(b.gridFins.Surfaces) > 0 {
+		finArea := 0.0
+		for _, s := range b.gridFins.Surfaces {
+			finArea += s.Area
+		}
+		bodyCd := physics.EngineFirstDragCoefficient(mach)
+		if bodyCd > 1e-6 {
+			area += finArea * physics.LatticeFinDragCoefficient(mach) / bodyCd
+		}
+	}
+	return area
+}
+
+// aeroSideArea возвращает эффективную площадь боковой проекции бустера, м²,
+// включая два продольных аэродинамических обтекателя (chines) поверх баллонов
+// COPV и магистралей по бортам корпуса Super Heavy.
+func (b *Booster) aeroSideArea() float64 {
+	const chineWidthFraction = 0.125 // по ~1.125 м на каждый борт при диаметре 9 м
+	return b.Config.FirstStageLength * b.Config.Diameter * (1 + 2*chineWidthFraction)
 }
 
 // landingDragDecel — сопротивление (м/с²), на которое вправе рассчитывать
@@ -4489,9 +5850,8 @@ func (b *Booster) landingDragDecel(nav orbit.NavState) float64 {
 		return 0
 	}
 	mach := speed / physics.Atmosphere(nav.Altitude).SoundSpeed
-	radius := b.Config.Diameter / 2
-	frontal := math.Pi * radius * radius
-	side := b.Config.FirstStageLength * b.Config.Diameter
+	frontal := b.aeroFrontalArea(mach)
+	side := b.aeroSideArea()
 
 	// Та же модель, что у физики и у остальных прогнозов. На tail-first
 	// продольная доля равна единице — тождество, а не поправка, но считается
@@ -4551,7 +5911,10 @@ func (b *Booster) landingThrottle(nav orbit.NavState) float64 {
 		return 0
 	}
 
-	desired, _, _, _ := b.landingAuthorityConstrainedThrust(nav)
+	desired := b.landingActuatorCommand
+	if !b.landingActuatorReady {
+		desired, _, _, _ = b.landingAuthorityConstrainedThrust(nav)
+	}
 
 	// The attitude loop points the engine axis along desired. Therefore the
 	// throttle must reproduce the complete force magnitude: using only its
@@ -4564,12 +5927,12 @@ func (b *Booster) landingThrottle(nav orbit.NavState) float64 {
 	_, aMaxCurrent := b.groupAccelEnvelope(nav, b.propulsion.Commissioned)
 	b.landingStoppingMarginLast = b.landingStoppingMargin(nav, aMaxCurrent)
 
-	return physics.Clamp(required/available, 0, 1)
+	return b.throttleForPhysicalThrust(physics.Clamp(required/available, 0, 1))
 }
 
 // checkSplashdown фиксирует касание воды.
 func (b *Booster) checkSplashdown() {
-	if b.phase != BoosterLandingBurn || b.state.Altitude() > 0 {
+	if (!b.landingPoweredPhase() && b.phase != BoosterCatchMissed) || b.state.Altitude() > 0 {
 		return
 	}
 
@@ -4633,6 +5996,7 @@ func (b *Booster) checkSplashdown() {
 		log.Printf("💥 Бустер жёстко ударился о воду на T+%.1f с: скорость %.1f м/с (верт. %.1f, гор. %.1f), промах %.0f м",
 			b.elapsed, b.splashTotalSpeed, descent, b.splashHorizontalSpeed, missDistance)
 	}
+	b.logCatchPlaneState()
 }
 
 // advanceTopple ведёт заваливание после приводнения к разрушению — тот же
@@ -4818,7 +6182,15 @@ func (b *Booster) updateAttitude(dt float64, targetQ physics.Quaternion, target 
 		Controllable:      thrust > 0,
 		AeroStable:        tailFirstInFlow(b.attitude.Orientation, nav.AirRelativeVelocity),
 		AggressiveSlew:    b.phase == BoosterBoostback,
-		Engines:           engines,
+		DesiredLateralForce: func() physics.Vec3 {
+			switch b.phase {
+			case BoosterLandingBurn, BoosterFinalDivert:
+				return b.terminalLateralAccelCmd.Scale(mass)
+			default:
+				return physics.Vec3{}
+			}
+		}(),
+		Engines: engines,
 	})
 
 	if b.attitude.UsingRCS && cfg.RCSMoment > 0 {
@@ -4931,7 +6303,11 @@ type BoosterTelemetry struct {
 	BodyPitchRate float64 `json:"bodyPitchRate"`
 	BodyYawRate   float64 `json:"bodyYawRate"`
 
-	FuelMass float64 `json:"fuelMass"`
+	FuelMass              float64 `json:"fuelMass"`
+	ActualThrust          float64 `json:"actualThrust"` // Н, сумма выходов камер после физической модели
+	ThrustToWeight        float64 `json:"thrustToWeight"`
+	MinimumThrustFraction float64 `json:"minimumThrustFraction"` // оценка доли тяги на минимальной команде
+	MinimumThrustMeasured bool    `json:"minimumThrustMeasured"`
 	// Throttle — среднее по работающим двигателям ФАКТИЧЕСКИ применённое
 	// значение (e.AppliedThrottle, после клэмпа MinThrottle внутри
 	// Engine.Update), а не запрос наведения — так было и раньше. Отдельно
@@ -4974,6 +6350,13 @@ type BoosterTelemetry struct {
 	// away. The unsigned horizontal speed alone cannot expose a crossrange or
 	// outbound leg.
 	TowerClosingVelocity float64 `json:"towerClosingVelocity,omitempty"`
+	TowerDistance        float64 `json:"towerDistance,omitempty"`
+	// Signed horizontal accelerations projected toward the tower. Positive
+	// values pull the booster toward it; negative values push it away.
+	FinTowardTowerAccel           float64 `json:"finTowardTowerAccel,omitempty"`
+	EngineTowardTowerAccel        float64 `json:"engineTowardTowerAccel,omitempty"`
+	FinCommandTowardTowerAccel    float64 `json:"finCommandTowardTowerAccel,omitempty"`
+	EngineCommandTowardTowerAccel float64 `json:"engineCommandTowardTowerAccel,omitempty"`
 
 	// HorizontalPositionError — модуль горизонтальной ошибки положения
 	// относительно launchTarget, м (см. landingHorizontalPositionError,
@@ -5043,14 +6426,22 @@ type BoosterTelemetry struct {
 	// прийти в цель невозможно; failed — решатель не сошёлся (это НЕ то
 	// же самое, что infeasible, см. gfold.Status).
 	GfoldStatus string `json:"gfoldStatus,omitempty"`
+	// GuidanceSource describes which law actually drives attitude and throttle.
+	// G-FOLD's plan miss is not a measure of execution accuracy by itself.
+	GuidanceSource         string `json:"landingGuidanceSource,omitempty"`
+	GuidanceFallbackReason string `json:"landingGuidanceFallbackReason,omitempty"`
+	GfoldCommandDelta      Float  `json:"gfoldCommandDelta"`
 
 	// GfoldSolves, GfoldFailures — сколько всего решений задачи наведения
 	// запрошено и сколько из них не удалось. Отказ не отменяет полёт:
 	// наведение продолжает вести по последнему удачному плану, и растущее
 	// число отказов при внешне нормальном полёте — единственный признак
 	// того, что план устаревает.
-	GfoldSolves   int `json:"gfoldSolves,omitempty"`
-	GfoldFailures int `json:"gfoldFailures,omitempty"`
+	GfoldSolves       int `json:"gfoldSolves,omitempty"`
+	GfoldFailures     int `json:"gfoldFailures,omitempty"`
+	GfoldInfeasible   int `json:"gfoldInfeasible,omitempty"`
+	GfoldSolverFailed int `json:"gfoldSolverFailed,omitempty"`
+	GfoldMissRejected int `json:"gfoldMissRejected,omitempty"`
 
 	// GfoldMiss — промах ПЛАНА, м: на сколько найденная траектория
 	// расходится с точкой посадки в терминальном узле. Ноль означает
@@ -5175,7 +6566,8 @@ type BoosterTelemetry struct {
 	// башни (см. catch_tower.go). Главная посадочная величина Super Heavy:
 	// LandingMissDistance выше меряет расстояние по земле до площадки,
 	// то есть до места, куда ступень как раз и не должна приходить.
-	Catch CatchTelemetry `json:"catch"`
+	Catch            CatchTelemetry `json:"catch"`
+	CatchAbortReason string         `json:"catchAbortReason,omitempty"`
 }
 
 // Telemetry собирает снимок состояния бустера. b может быть nil — метод
@@ -5210,6 +6602,10 @@ func azimuthWhenDefined(angle, axisTilt float64) float64 {
 func boosterTelemetry(b *Booster, elapsed float64) *BoosterTelemetry {
 	if b == nil {
 		return nil
+	}
+	var catchAbortReason string
+	if b.captureStaging && b.abortReason != landingAbortNone {
+		catchAbortReason = b.abortReason.String()
 	}
 
 	// Положение переводится в земные координаты по времени ОСТАНОВКИ, если
@@ -5265,14 +6661,35 @@ func boosterTelemetry(b *Booster, elapsed float64) *BoosterTelemetry {
 	ge, gn, _ := frame.Decompose(ground)
 	horizontalSpeed := math.Hypot(ge, gn)
 
-	// HorizontalPositionError (Stage 4.12) — только Frame нужен из
-	// NavState, остальные поля landingHorizontalPositionError не читает.
-	positionError := b.landingHorizontalPositionError(orbit.NavState{Frame: frame})
+	// Use the true current position for telemetry, including after a frozen
+	// flight. Guidance itself continues to use the sensed navigation state.
+	positionError := b.landingHorizontalPositionErrorAt(
+		orbit.NavState{Position: b.state.Position, Frame: frame}, at)
 	horizontalPositionError := positionError.Norm()
 	towerClosingVelocity := 0.0
 	horizontalGround := frame.East.Scale(ge).Add(frame.North.Scale(gn))
+	finTowardTowerAccel, engineTowardTowerAccel := 0.0, 0.0
+	finCommandTowardTowerAccel, engineCommandTowardTowerAccel := 0.0, 0.0
 	if positionError.Norm() > 1e-9 {
-		towerClosingVelocity = -horizontalGround.Dot(positionError.Unit())
+		toward := positionError.Unit().Scale(-1)
+		towerClosingVelocity = horizontalGround.Dot(toward)
+		mass := b.dryMass() + b.propulsion.PropellantMass()
+		if mass > 0 {
+			if b.attitude.Surfaces != nil {
+				finForce := b.attitude.Orientation.Rotate(b.attitude.Surfaces.Force)
+				finTowardTowerAccel = finForce.Dot(toward) / mass
+			}
+			engineTowardTowerAccel = b.attitude.ThrustDirection().Dot(toward) *
+				b.propulsion.TotalThrust / mass
+			finCommand := b.terminalLateralAccelCmd
+			if b.phase == BoosterCoast {
+				finCommand = b.coastLateralAccelCmd
+			}
+			finCommandTowardTowerAccel = finCommand.Dot(toward)
+			if b.landingPoweredPhase() {
+				engineCommandTowardTowerAccel = b.landingActuatorCommand.Dot(toward) / mass
+			}
+		}
 	}
 
 	tiltFromUp := func(v physics.Vec3) float64 {
@@ -5296,6 +6713,10 @@ func boosterTelemetry(b *Booster, elapsed float64) *BoosterTelemetry {
 			Thrust:    e.Thrust,
 			MaxThrust: maxThrust,
 			ISP:       e.SpecificImpulse,
+		}
+		if b.attitude.UsingEngineTVC && i < len(b.attitude.EngineGimbal) {
+			engines[i].GimbalPitch = b.attitude.EngineGimbal[i].Pitch * physics.RadToDeg
+			engines[i].GimbalYaw = b.attitude.EngineGimbal[i].Yaw * physics.RadToDeg
 		}
 		if e.Chamber != nil {
 			engines[i].ChamberTemp = e.Chamber.Temperature - 273.15
@@ -5352,25 +6773,35 @@ func boosterTelemetry(b *Booster, elapsed float64) *BoosterTelemetry {
 		BodyPitchRate: b.attitude.Omega.Y * physics.RadToDeg,
 		BodyYawRate:   b.attitude.Omega.Z * physics.RadToDeg,
 
-		FuelMass: b.propulsion.PropellantMass(),
-		Throttle: throttle,
+		FuelMass:     b.propulsion.PropellantMass(),
+		ActualThrust: b.propulsion.TotalThrust,
+		ThrustToWeight: b.propulsion.TotalThrust /
+			((b.dryMass() + b.propulsion.PropellantMass()) * physics.GravityMagnitudeAtAltitude(b.state.Altitude())),
+		MinimumThrustFraction: b.minimumPhysicalThrustFraction(),
+		MinimumThrustMeasured: b.lowThrottleThrustFraction > 0,
+		Throttle:              throttle,
 
 		RequiredThrust:  b.landingRequiredThrustLast,
 		EngineGroup:     b.propulsion.Commissioned,
 		ThrottleLimited: throttleLimited,
 		StoppingMargin:  b.landingStoppingMarginLast,
 
-		HorizontalVelocity:       horizontalSpeed,
-		TowerClosingVelocity:     towerClosingVelocity,
-		HorizontalPositionError:  horizontalPositionError,
-		BodyTilt:                 bodyTilt,
-		TargetTilt:               targetTilt,
-		DesiredThrustMagnitude:   b.landingDesiredThrustLast.Norm(),
-		DesiredThrustTilt:        desiredThrustTilt,
-		AngularStoppingMargin:    b.landingAngularStoppingMarginLast * physics.RadToDeg,
-		LandingGuidanceSaturated: b.landingGuidanceSaturatedLast,
-		ControlMargin:            b.landingControlMarginLast,
-		AuthorityLimited:         b.landingMarginLimitedLast,
+		HorizontalVelocity:            horizontalSpeed,
+		TowerClosingVelocity:          towerClosingVelocity,
+		TowerDistance:                 horizontalPositionError,
+		FinTowardTowerAccel:           finTowardTowerAccel,
+		EngineTowardTowerAccel:        engineTowardTowerAccel,
+		FinCommandTowardTowerAccel:    finCommandTowardTowerAccel,
+		EngineCommandTowardTowerAccel: engineCommandTowardTowerAccel,
+		HorizontalPositionError:       horizontalPositionError,
+		BodyTilt:                      bodyTilt,
+		TargetTilt:                    targetTilt,
+		DesiredThrustMagnitude:        b.landingDesiredThrustLast.Norm(),
+		DesiredThrustTilt:             desiredThrustTilt,
+		AngularStoppingMargin:         b.landingAngularStoppingMarginLast * physics.RadToDeg,
+		LandingGuidanceSaturated:      b.landingGuidanceSaturatedLast,
+		ControlMargin:                 b.landingControlMarginLast,
+		AuthorityLimited:              b.landingMarginLimitedLast,
 
 		FinTorqueRequested: b.attitude.RequestedTorque.Norm(),
 		FinTorqueDelivered: b.attitude.PredictedSurfaceTorque.Norm(),
@@ -5387,8 +6818,14 @@ func boosterTelemetry(b *Booster, elapsed float64) *BoosterTelemetry {
 		CoastLeanApplied:   Float(b.coastLeanApplied),
 
 		GfoldStatus:                gfoldStatusString(b),
+		GuidanceSource:             b.landingGuidanceSource,
+		GuidanceFallbackReason:     b.landingFallbackReason,
+		GfoldCommandDelta:          Float(b.gfoldCommandDelta()),
 		GfoldSolves:                b.gfold.solves,
 		GfoldFailures:              b.gfold.failures,
+		GfoldInfeasible:            b.gfold.infeasible,
+		GfoldSolverFailed:          b.gfold.solverFailed,
+		GfoldMissRejected:          b.gfold.missRejected,
 		GfoldMiss:                  b.gfold.miss,
 		GfoldTimeOfFlight:          b.gfold.timeOfFlig,
 		GfoldNodes:                 b.gfold.nodes,
@@ -5409,6 +6846,7 @@ func boosterTelemetry(b *Booster, elapsed float64) *BoosterTelemetry {
 		CrossrangeError:            missCrossrange,
 		LandingMissDistance:        Float(b.landingMissDistanceLast),
 		Catch:                      catchTelemetry(b.tower, b.catch),
+		CatchAbortReason:           catchAbortReason,
 
 		Splashdown:            b.phase == BoosterSplashdown || b.phase == BoosterDestroyed,
 		Destroyed:             b.phase == BoosterDestroyed,

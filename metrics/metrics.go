@@ -138,13 +138,18 @@ var (
 	// её камеры (S1-1 … S1-N) публикуются через тот же rocket_engine_*
 	// с engine_id, что и у корабля — идентификаторы не пересекаются, а вести
 	// две параллельные пары метрик под одни и те же величины незачем.
-	boosterAltitude        = gauge("rocket_booster_altitude_meters", "Высота возвращающегося бустера")
-	boosterLatitude        = gauge("rocket_booster_latitude", "Широта возвращающегося бустера")
-	boosterLongitude       = gauge("rocket_booster_longitude", "Долгота возвращающегося бустера")
-	boosterVVel            = gauge("rocket_booster_vertical_velocity_mps", "Вертикальная скорость бустера")
-	boosterHVel            = gauge("rocket_booster_horizontal_velocity_mps", "Горизонтальная скорость бустера относительно поверхности")
-	boosterTowerClosingVel = gauge("rocket_booster_tower_closing_velocity_mps", "Горизонтальная скорость сближения бустера с башней; положительная — к башне")
-	boosterTVel            = gauge("rocket_booster_total_velocity_mps", "Полная скорость бустера")
+	boosterAltitude                      = gauge("rocket_booster_altitude_meters", "Высота возвращающегося бустера")
+	boosterLatitude                      = gauge("rocket_booster_latitude", "Широта возвращающегося бустера")
+	boosterLongitude                     = gauge("rocket_booster_longitude", "Долгота возвращающегося бустера")
+	boosterVVel                          = gauge("rocket_booster_vertical_velocity_mps", "Вертикальная скорость бустера")
+	boosterHVel                          = gauge("rocket_booster_horizontal_velocity_mps", "Горизонтальная скорость бустера относительно поверхности")
+	boosterTowerClosingVel               = gauge("rocket_booster_tower_closing_velocity_mps", "Горизонтальная скорость сближения бустера с башней; положительная — к башне")
+	boosterTowerDistance                 = gauge("rocket_booster_tower_distance_m", "Горизонтальное расстояние бустера до башни, м")
+	boosterFinTowardTowerAccel           = gauge("rocket_booster_grid_fin_accel_toward_tower_mps2", "Фактическое горизонтальное ускорение от решётчатых рулей к башне; отрицательное — от башни")
+	boosterEngineTowardTowerAccel        = gauge("rocket_booster_engine_accel_toward_tower_mps2", "Фактическое горизонтальное ускорение от тяги к башне; отрицательное — от башни")
+	boosterFinCommandTowardTowerAccel    = gauge("rocket_booster_grid_fin_command_toward_tower_mps2", "Запрошенное у рулей горизонтальное ускорение к башне")
+	boosterEngineCommandTowardTowerAccel = gauge("rocket_booster_engine_command_toward_tower_mps2", "Запрошенное у двигателей горизонтальное ускорение к башне")
+	boosterTVel                          = gauge("rocket_booster_total_velocity_mps", "Полная скорость бустера")
 	// Сырые углы Эйлера: диагностические. Азимут выдаётся в 0…360, крен —
 	// в −180…180, и оба рвутся на границах там, где корпус поворачивается
 	// плавно. Для чтения ориентации служат непрерывные двойники ниже.
@@ -192,18 +197,23 @@ var (
 	// сколь угодно быстро при сколь угодно медленном физическом вращении, —
 	// и никакое разворачивание этого не лечит, потому что лечить тут нечего:
 	// такова сама координата. Судить о вращении следует по этим трём.
-	boosterRateRoll   = gauge("rocket_booster_body_roll_rate_dps", "Угловая скорость бустера вокруг продольной оси, град/с")
-	boosterRatePitch  = gauge("rocket_booster_body_pitch_rate_dps", "Угловая скорость бустера по тангажу (связанная ось), град/с")
-	boosterRateYaw    = gauge("rocket_booster_body_yaw_rate_dps", "Угловая скорость бустера по рысканию (связанная ось), град/с")
-	boosterFuelMass   = gauge("rocket_booster_fuel_mass_kg", "Остаток топлива бустера")
-	boosterThrottle   = gauge("rocket_booster_throttle_percent", "Уставка тяги бустера")
-	boosterEngines    = gauge("rocket_booster_engines_running", "Число работающих камер бустера")
-	boosterPhase      = gauge("rocket_booster_phase", "Фаза возврата: 0 — разворотный импульс, 1 — баллистика, 2 — посадочный импульс, 3 — приводнение, 4 — разрушен")
-	boosterVentGas    = gauge("rocket_booster_vent_gas_kg", "Остаток газа наддува (питает и баки, и ориентацию на пассивном участке)")
-	boosterTilt       = gauge("rocket_booster_tilt_deg", "Угол завала после приводнения, градусы")
-	boosterSplashV    = gauge("rocket_booster_splash_speed_mps", "Скорость в момент касания воды")
-	boosterSplashdown = gauge("rocket_booster_splashdown", "1 — коснулся воды")
-	boosterDestroyed  = gauge("rocket_booster_destroyed", "1 — разрушен")
+	boosterRateRoll              = gauge("rocket_booster_body_roll_rate_dps", "Угловая скорость бустера вокруг продольной оси, град/с")
+	boosterRatePitch             = gauge("rocket_booster_body_pitch_rate_dps", "Угловая скорость бустера по тангажу (связанная ось), град/с")
+	boosterRateYaw               = gauge("rocket_booster_body_yaw_rate_dps", "Угловая скорость бустера по рысканию (связанная ось), град/с")
+	boosterFuelMass              = gauge("rocket_booster_fuel_mass_kg", "Остаток топлива бустера")
+	boosterThrottle              = gauge("rocket_booster_throttle_percent", "Уставка тяги бустера")
+	boosterActualThrust          = gauge("rocket_booster_actual_thrust_newton", "Фактическая суммарная тяга двигателей бустера, Н")
+	boosterRequiredThrust        = gauge("rocket_booster_required_thrust_newton", "Тяга, запрошенная посадочным наведением, Н")
+	boosterThrustToWeight        = gauge("rocket_booster_thrust_to_weight", "Фактическая тяговооружённость бустера")
+	boosterMinimumThrustFraction = gauge("rocket_booster_minimum_thrust_fraction", "Оценка фактической доли номинальной тяги на минимальной команде газа")
+	boosterMinimumThrustMeasured = gauge("rocket_booster_minimum_thrust_measured", "Нижняя граница тяги измерена в этом полёте: 1 — да, 0 — пока паспортное предположение")
+	boosterEngines               = gauge("rocket_booster_engines_running", "Число работающих камер бустера")
+	boosterPhase                 = gauge("rocket_booster_phase", "Фаза возврата: -1 — в составе связки, 0 — разворотный импульс, 1 — баллистика, 2 — посадочный импульс, 3 — терминальный боковой манёвр к рукам, 4 — промах мимо зоны захвата, 5 — пойман, 6 — приводнение, 7 — разрушен")
+	boosterVentGas               = gauge("rocket_booster_vent_gas_kg", "Остаток газа наддува (питает и баки, и ориентацию на пассивном участке)")
+	boosterTilt                  = gauge("rocket_booster_tilt_deg", "Угол завала после приводнения, градусы")
+	boosterSplashV               = gauge("rocket_booster_splash_speed_mps", "Скорость в момент касания воды")
+	boosterSplashdown            = gauge("rocket_booster_splashdown", "1 — коснулся воды")
+	boosterDestroyed             = gauge("rocket_booster_destroyed", "1 — разрушен")
 
 	boosterFinDeflection = gaugeVec("rocket_booster_grid_fin_deflection_deg", "Угол раскрытия решётчатого руля")
 
@@ -245,10 +255,20 @@ var (
 
 	boosterGfoldStatus = gauge("rocket_booster_gfold_status",
 		"Исход последнего решения задачи наведения: 0 — решение найдено, 1 — цель недостижима, 2 — решатель не сошёлся, NaN — задача ещё не решалась")
+	boosterGuidanceSource = gauge("rocket_booster_landing_guidance_source",
+		"Источник команды тяги для ориентации и дросселя: 1 — G-FOLD, 0 — резервный терминальный закон, NaN — посадочный импульс ещё не начался")
+	boosterGfoldCommandDelta = gauge("rocket_booster_gfold_command_delta_newton",
+		"Разница между командой G-FOLD и командой после физических ограничений, Н; NaN когда G-FOLD не управляет")
 	boosterGfoldSolves = gauge("rocket_booster_gfold_solves_total",
 		"Сколько раз запрошено решение задачи наведения посадочного импульса")
 	boosterGfoldFailures = gauge("rocket_booster_gfold_failures_total",
-		"Сколько решений не удалось получить (ступень летит по предыдущему плану)")
+		"Сколько решений не удалось получить (исполнительный контур переходит на резервный закон)")
+	boosterGfoldInfeasible = gauge("rocket_booster_gfold_infeasible_total",
+		"Сколько раз G-FOLD доказал недостижимость терминального состояния")
+	boosterGfoldSolverFailed = gauge("rocket_booster_gfold_solver_failed_total",
+		"Сколько раз численный решатель G-FOLD не сошёлся")
+	boosterGfoldMissRejected = gauge("rocket_booster_gfold_miss_rejected_total",
+		"Сколько оптимальных решений отклонено из-за промаха больше допуска")
 	boosterGfoldMiss = gauge("rocket_booster_gfold_plan_miss_meters",
 		"Промах ПЛАНА: расхождение терминального узла найденной траектории с точкой посадки")
 	boosterGfoldTof = gauge("rocket_booster_gfold_time_of_flight_seconds",
@@ -322,13 +342,20 @@ func collectors() []prometheus.Collector {
 		engineThrustGauge, engineIspGauge, engineChamberGauge,
 		engineNozzleGauge, engineWallGauge, engineTurbineGauge,
 		boosterAltitude, boosterLatitude, boosterLongitude,
-		boosterVVel, boosterHVel, boosterTowerClosingVel, boosterTVel, boosterPitch, boosterYaw, boosterRoll,
+		boosterVVel, boosterHVel, boosterTowerClosingVel, boosterTowerDistance,
+		boosterFinTowardTowerAccel, boosterEngineTowardTowerAccel,
+		boosterFinCommandTowardTowerAccel, boosterEngineCommandTowardTowerAccel,
+		boosterTVel, boosterPitch, boosterYaw, boosterRoll,
 		boosterAxisTilt, boosterAttErr, boosterRollInt,
 		boosterRateRoll, boosterRatePitch, boosterRateYaw,
-		boosterFuelMass, boosterThrottle, boosterEngines, boosterPhase,
+		boosterFuelMass, boosterThrottle, boosterActualThrust, boosterRequiredThrust,
+		boosterThrustToWeight, boosterMinimumThrustFraction, boosterMinimumThrustMeasured,
+		boosterEngines, boosterPhase,
 		boosterVentGas, boosterTilt, boosterSplashV, boosterSplashdown, boosterDestroyed,
 		boosterFinDeflection,
-		boosterGfoldStatus, boosterGfoldSolves, boosterGfoldFailures,
+		boosterGfoldStatus, boosterGuidanceSource, boosterGfoldCommandDelta,
+		boosterGfoldSolves, boosterGfoldFailures,
+		boosterGfoldInfeasible, boosterGfoldSolverFailed, boosterGfoldMissRejected,
 		boosterFinTorqueReq, boosterFinTorqueDone, boosterFinSaturated,
 		boosterGfoldShadowStatus, boosterGfoldShadowMiss, boosterGfoldShadowTof,
 		boosterGfoldShadowReach,
@@ -371,10 +398,15 @@ func undefinedOnStart() []prometheus.Gauge {
 		// Бустер существует только на носителях с активным возвратом. До
 		// первого снимка T+0 данных ещё нет, поэтому начальное значение NaN.
 		boosterAltitude, boosterLatitude, boosterLongitude,
-		boosterVVel, boosterHVel, boosterTowerClosingVel, boosterTVel, boosterPitch, boosterYaw, boosterRoll,
+		boosterVVel, boosterHVel, boosterTowerClosingVel, boosterTowerDistance,
+		boosterFinTowardTowerAccel, boosterEngineTowardTowerAccel,
+		boosterFinCommandTowardTowerAccel, boosterEngineCommandTowardTowerAccel,
+		boosterTVel, boosterPitch, boosterYaw, boosterRoll,
 		boosterAxisTilt, boosterAttErr, boosterRollInt,
 		boosterRateRoll, boosterRatePitch, boosterRateYaw,
-		boosterFuelMass, boosterThrottle, boosterEngines, boosterPhase,
+		boosterFuelMass, boosterThrottle, boosterActualThrust, boosterRequiredThrust,
+		boosterThrustToWeight, boosterMinimumThrustFraction, boosterMinimumThrustMeasured,
+		boosterEngines, boosterPhase,
 		boosterVentGas, boosterTilt, boosterSplashV, boosterSplashdown, boosterDestroyed,
 	}
 }
@@ -572,13 +604,18 @@ type GridFinSample struct {
 type BoosterSample struct {
 	Phase float64
 
-	Altitude             float64
-	Latitude             float64
-	Longitude            float64
-	VerticalVelocity     float64
-	HorizontalVelocity   float64
-	TowerClosingVelocity float64
-	TotalVelocity        float64
+	Altitude                      float64
+	Latitude                      float64
+	Longitude                     float64
+	VerticalVelocity              float64
+	HorizontalVelocity            float64
+	TowerClosingVelocity          float64
+	TowerDistance                 float64
+	FinTowardTowerAccel           float64
+	EngineTowardTowerAccel        float64
+	FinCommandTowardTowerAccel    float64
+	EngineCommandTowardTowerAccel float64
+	TotalVelocity                 float64
 
 	Pitch, Yaw, Roll float64
 
@@ -592,9 +629,14 @@ type BoosterSample struct {
 	// связанных осях, град/с.
 	BodyRollRate, BodyPitchRate, BodyYawRate float64
 
-	FuelMass       float64
-	Throttle       float64
-	EnginesRunning float64
+	FuelMass              float64
+	Throttle              float64
+	ActualThrust          float64
+	RequiredThrust        float64
+	ThrustToWeight        float64
+	MinimumThrustFraction float64
+	MinimumThrustMeasured bool
+	EnginesRunning        float64
 
 	// VentGasMass — остаток газа наддува в баках, кг: тот же ресурс держит
 	// в них давление и питает стравливание для ориентации на пассивном
@@ -613,8 +655,13 @@ type BoosterSample struct {
 	// ещё ни разу не решалась, и это осмысленно отличается от нуля («решение
 	// найдено»), см. CLAUDE.md про неопределённые величины.
 	GfoldStatus        float64
+	GuidanceSource     float64
+	GfoldCommandDelta  float64
 	GfoldSolves        float64
 	GfoldFailures      float64
+	GfoldInfeasible    float64
+	GfoldSolverFailed  float64
+	GfoldMissRejected  float64
 	GfoldMiss          float64
 	GfoldTimeOfFlight  float64
 	GfoldPlannedFuel   float64
@@ -664,6 +711,11 @@ func SetBooster(s BoosterSample) {
 	boosterVVel.Set(s.VerticalVelocity)
 	boosterHVel.Set(s.HorizontalVelocity)
 	boosterTowerClosingVel.Set(s.TowerClosingVelocity)
+	boosterTowerDistance.Set(s.TowerDistance)
+	boosterFinTowardTowerAccel.Set(s.FinTowardTowerAccel)
+	boosterEngineTowardTowerAccel.Set(s.EngineTowardTowerAccel)
+	boosterFinCommandTowardTowerAccel.Set(s.FinCommandTowardTowerAccel)
+	boosterEngineCommandTowardTowerAccel.Set(s.EngineCommandTowardTowerAccel)
 	boosterTVel.Set(s.TotalVelocity)
 	boosterPitch.Set(s.Pitch)
 	boosterYaw.Set(s.Yaw)
@@ -676,6 +728,11 @@ func SetBooster(s BoosterSample) {
 	boosterRateYaw.Set(s.BodyYawRate)
 	boosterFuelMass.Set(s.FuelMass)
 	boosterThrottle.Set(s.Throttle)
+	boosterActualThrust.Set(s.ActualThrust)
+	boosterRequiredThrust.Set(s.RequiredThrust)
+	boosterThrustToWeight.Set(s.ThrustToWeight)
+	boosterMinimumThrustFraction.Set(s.MinimumThrustFraction)
+	boosterMinimumThrustMeasured.Set(boolToFloat(s.MinimumThrustMeasured))
 	boosterEngines.Set(s.EnginesRunning)
 	boosterVentGas.Set(s.VentGasMass)
 	boosterTilt.Set(s.Tilt)
@@ -689,8 +746,13 @@ func SetBooster(s BoosterSample) {
 		boosterSplashV.Set(math.NaN())
 	}
 	boosterGfoldStatus.Set(s.GfoldStatus)
+	boosterGuidanceSource.Set(s.GuidanceSource)
+	boosterGfoldCommandDelta.Set(s.GfoldCommandDelta)
 	boosterGfoldSolves.Set(s.GfoldSolves)
 	boosterGfoldFailures.Set(s.GfoldFailures)
+	boosterGfoldInfeasible.Set(s.GfoldInfeasible)
+	boosterGfoldSolverFailed.Set(s.GfoldSolverFailed)
+	boosterGfoldMissRejected.Set(s.GfoldMissRejected)
 	boosterGfoldMiss.Set(s.GfoldMiss)
 	boosterFinTorqueReq.Set(s.FinTorqueRequested)
 	boosterFinTorqueDone.Set(s.FinTorqueDelivered)

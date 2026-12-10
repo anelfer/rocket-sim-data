@@ -8,6 +8,7 @@ import (
 	"rocketTelemetrySim/simulator/env"
 	"rocketTelemetrySim/simulator/orbit"
 	"rocketTelemetrySim/simulator/physics"
+	"rocketTelemetrySim/simulator/propulsion"
 	"rocketTelemetrySim/simulator/vehicle"
 )
 
@@ -136,9 +137,11 @@ func (s *Simulation) mecoReserveThreshold() float64 {
 	running := s.propulsion.RunningEngines()
 	hotStage := 0.0
 	if running > 0 {
-		// Conservative shutdown-tail estimate: the five retained chambers may
-		// continue near their pre-MECO flow while turbopumps and valves settle.
-		hotStage = s.Config.StageSeparationDelay * float64(hotStageEngines) / float64(running)
+		// Five retained chambers throttle down to hotStageThrottle during the
+		// hot-staging delay while the remaining 28 chambers shut down immediately.
+		curThrottle := math.Max(s.appliedThrottle(), hotStageThrottle)
+		hotStage = 0.65 * s.Config.StageSeparationDelay * (hotStageThrottle / curThrottle) *
+			float64(hotStageEngines) / float64(running)
 	}
 	return reserve + flow*(lag+hotStage)
 }
@@ -249,6 +252,8 @@ func (s *Simulation) performStageSeparation() {
 	s.syncAttachedShip()
 	if cfg.BoosterReturn {
 		s.booster.detach(s.elapsed)
+		s.booster.predictionWind = s.wind
+		s.booster.predictionDensityFactor = s.dispersion.DensityFactor
 		s.booster.hotStageFlipKick(s.elapsed)
 		s.calibrateBoosterBoard()
 	} else {
@@ -273,6 +278,8 @@ func (s *Simulation) performStageSeparation() {
 	s.flightBody = s.ship.flightBody
 	s.dryMass = s.propulsion.DryMass()
 	s.state.FuelMass = s.propulsion.PropellantMass()
+	s.fuelSensor = propulsion.NewSensorAt(propulsion.DefaultPropellantSensor(s.state.FuelMass), s.state.FuelMass)
+	s.sensedFuelMass = s.state.FuelMass
 	s.propulsion.StartAll()
 	for i := range s.engines {
 		s.engines[i].Running = true
@@ -416,8 +423,13 @@ func (s *Simulation) shouldSECO(nav orbit.NavState) bool {
 		}
 		// Запаса на довыведение хватает, но резать манёвр по одному
 		// апоцентру нельзя (см. pegSecoReadyTgo) — ждём, пока сам PEG
-		// сочтёт прямое выведение законченным.
-		return s.gnc.PredictedTgo <= pegSecoReadyTgo
+		// сочтёт прямое выведение законченным, либо пока инерционный вынос
+		// вертикальной скорости первой ступени не поднял апоцентр заметно выше
+		// цели при уже малом потребном импульсе скругления в апоцентре.
+		if s.gnc.PredictedTgo <= pegSecoReadyTgo {
+			return true
+		}
+		return el.ApoapsisAltitude >= target*1.08 && required <= 950
 	}
 
 	return false

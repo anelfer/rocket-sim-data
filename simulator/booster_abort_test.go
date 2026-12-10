@@ -10,6 +10,74 @@ import (
 	"rocketTelemetrySim/simulator/vehicle"
 )
 
+func TestTerminalCaptureAbort(t *testing.T) {
+	tower := newCatchTower(testBoosterConfig(t))
+	const elapsed = 400.0
+	cases := []struct {
+		name        string
+		alongOffset float64
+		towardTower float64
+		attemptAge  float64
+		linkLost    bool
+		want        landingAbortReason
+	}{
+		{"controlled approach", 12, 3, 15, false, landingAbortNone},
+		{"small overshoot in front of tower", -10, 1, 15, false, landingAbortNone},
+		{"cannot brake before tower", 80, 45, 15, false, landingAbortCaptureCorridor},
+		{"behind tower and trying to return", -97, -8, 25, false, landingAbortCaptureCorridor},
+		{"alignment timeout", 30, 0, captureAttemptLimit, false, landingAbortCaptureTimeout},
+		{"tracking lost", 30, 0, 15, true, landingAbortCaptureLink},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			position := physics.ECEFToECI(tower.TargetECEF().
+				Add(tower.along.Scale(tc.alongOffset)).Add(tower.up.Scale(97)), elapsed)
+			ground := physics.ECEFToECI(tower.along.Scale(-tc.towardTower), elapsed)
+			velocity := physics.CorotatingVelocity(position).Add(ground)
+			b := newTestBooster(t, position, velocity, elapsed)
+			b.phase = BoosterFinalDivert
+			b.captureStaging = true
+			b.captureStartedAt = elapsed - tc.attemptAge
+			b.towerLink = !tc.linkLost
+			b.setEngineGroup(boosterLandingMid)
+			nav := orbit.NewNavState(position, velocity, physics.Vec3{}, b.dryMass()+b.state.FuelMass,
+				0, cfgVacuumISP(b.Config), elapsed, orbit.PhaseEntry)
+
+			b.updateCaptureAbort(nav)
+			if b.abortReason != tc.want {
+				t.Fatalf("abort reason = %v, want %v", b.abortReason, tc.want)
+			}
+			if tc.want == landingAbortNone {
+				if !b.captureApproachActive() {
+					t.Fatal("feasible approach was abandoned")
+				}
+				return
+			}
+
+			b.towerLink = true
+			b.updateCaptureAbort(nav)
+			b.enterCaptureApproach(nav)
+			if b.phase != BoosterCatchMissed || b.plan.Decision != landingAborted || b.captureApproachActive() {
+				t.Fatalf("capture reopened after abort: phase=%v, decision=%v", b.phase, b.plan.Decision)
+			}
+			if b.landingHorizontalAccelDemand(nav).Norm() > 0 {
+				t.Fatal("aborted stage is still steering toward the tower")
+			}
+			if tc.name == "cannot brake before tower" {
+				if !b.missedCaptureOverflight || b.missedCaptureVerticalAccel(nav, 0, 9.8) <= 9.8 {
+					t.Fatal("stage should climb to clear the tower before descending")
+				}
+				nav.Position = physics.ECEFToECI(tower.base.Sub(tower.along.Scale(20)).
+					Add(tower.up.Scale(155)), elapsed)
+				b.updateMissedCaptureEngines(nav, 0.05)
+				if b.missedCaptureOverflight {
+					t.Fatal("overflight clearance did not release after passing the tower")
+				}
+			}
+		})
+	}
+}
+
 // boosterInCoast прогоняет миссию до пассивного участка возврата и отдаёт
 // бустер вместе с его навигационным состоянием.
 func boosterInCoast(t *testing.T, seed int64) (*Booster, orbit.NavState) {
@@ -87,6 +155,7 @@ func TestEmptyTanksForceAbort(t *testing.T) {
 	b.propulsion.FuelTank.Mass = 0
 	b.propulsion.OxTank.Mass = 0
 	b.state.FuelMass = 0
+	b.sensedFuelMass = 0
 	b.ignitionAltValid = false // состояние изменилось — кеш прогноза устарел
 
 	if reason := b.landingAbortReason(nav); reason == landingAbortNone {

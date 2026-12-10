@@ -3722,19 +3722,29 @@
                   "index": 3
                 },
                 "3": {
-                  "text": "Splashdown",
-                  "color": "semi-dark-green",
+                  "text": "Final Divert",
+                  "color": "purple",
                   "index": 4
                 },
                 "4": {
-                  "text": "Destroyed",
-                  "color": "red",
+                  "text": "Catch Missed",
+                  "color": "dark-orange",
                   "index": 5
                 },
                 "5": {
                   "text": "Caught",
                   "color": "green",
                   "index": 6
+                },
+                "6": {
+                  "text": "Splashdown",
+                  "color": "semi-dark-green",
+                  "index": 7
+                },
+                "7": {
+                  "text": "Destroyed",
+                  "color": "red",
+                  "index": 8
                 }
               }
             }
@@ -3789,7 +3799,7 @@
       ],
       "title": "Фаза возврата бустера",
       "type": "timeseries",
-      "description": "−1 — в составе связки, 0 — разворотный импульс, 1 — баллистический спуск, 2 — посадочный импульс, 3 — приводнение, 4 — разрушен, 5 — пойман."
+      "description": "−1 — в составе связки, 0 — разворотный импульс, 1 — баллистический спуск, 2 — посадочный импульс, 3 — терминальный боковой манёвр к рукам, 4 — промах мимо зоны захвата, 5 — пойман, 6 — приводнение, 7 — разрушен."
     },
     {
       "datasource": {
@@ -3994,8 +4004,8 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "rocket_booster_throttle_percent",
-          "legendFormat": "Уставка тяги",
+          "expr": "100 * rocket_booster_throttle_percent",
+          "legendFormat": "Команда газа",
           "range": true,
           "refId": "A"
         },
@@ -4011,7 +4021,7 @@
           "refId": "B"
         }
       ],
-      "title": "Тяга и число работающих камер бустера",
+      "title": "Команда газа и число работающих камер бустера",
       "type": "timeseries"
     },
     {
@@ -5857,6 +5867,488 @@
       "title": "Решётчатые рули: запрошено и выдано",
       "type": "timeseries",
       "description": "Насыщение рулей: контур ориентации просит момент, распределитель назначает углы, и по ним рули дают столько, сколько дают. Пока обе кривые совпадают, рули не на упоре — один лишь фактический угол раскрытия этого не показывает: он одинаков и когда рулей хватает с запасом, и когда они упёрлись."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 20,
+            "gradientMode": "none",
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 201
+      },
+      "id": 317,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rocket_booster_landing_guidance_source",
+          "legendFormat": "источник: 1 G-FOLD, 0 резерв",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rocket_booster_gfold_infeasible_total",
+          "legendFormat": "недостижимо",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rocket_booster_gfold_solver_failed_total",
+          "legendFormat": "решатель не сошёлся",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rocket_booster_gfold_miss_rejected_total",
+          "legendFormat": "промах плана больше допуска",
+          "range": true,
+          "refId": "D"
+        }
+      ],
+      "title": "Посадочное наведение: фактический источник и причины отказов",
+      "type": "timeseries",
+      "description": "1 — тягу задаёт G-FOLD с обратной связью; 0 — резервный закон. Счётчики разделяют недостижимую цель, отказ решателя и план с промахом больше допуска."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 20,
+            "gradientMode": "none",
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "newton"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 201
+      },
+      "id": 318,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rocket_booster_gfold_command_delta_newton",
+          "legendFormat": "ограничение команды",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "G-FOLD: отличие команды от исполнимой тяги",
+      "type": "timeseries",
+      "description": "Модуль разности между командой G-FOLD и вектором после ограничений тяги, наклона и управляющего момента. Рост означает, что вычисленный план физически не отрабатывается."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 20,
+            "gradientMode": "none",
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "newton"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 209
+      },
+      "id": 319,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rocket_booster_actual_thrust_newton",
+          "legendFormat": "фактическая тяга",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rocket_booster_required_thrust_newton",
+          "legendFormat": "запрос наведения",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Бустер: запрошенная и фактическая тяга",
+      "type": "timeseries",
+      "description": "Фактическая тяга берётся из камер после расчёта насосов, давления и сопел. Разница с запросом наведения показывает реальную ошибку исполнительного тракта."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 20,
+            "gradientMode": "none",
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "минимальная тяга / номинал"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 209
+      },
+      "id": 320,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rocket_booster_thrust_to_weight",
+          "legendFormat": "тяга / вес",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rocket_booster_minimum_thrust_fraction",
+          "legendFormat": "минимальная тяга / номинал",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rocket_booster_minimum_thrust_measured",
+          "legendFormat": "минимум измерен",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "title": "Бустер: тяговооружённость и измеренный минимум",
+      "type": "timeseries",
+      "description": "Тяговооружённость вычислена из фактической тяги и текущего веса. Нижняя доля тяги измеряется при устойчивой работе на минимальной команде; до измерения показано паспортное предположение."
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "lengthm", "color": {"mode": "palette-classic"}}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 217},
+      "id": 321,
+      "options": {"legend": {"displayMode": "table", "placement": "bottom", "showLegend": true}, "tooltip": {"mode": "multi", "sort": "none"}},
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "rocket_booster_tower_distance_m", "legendFormat": "расстояние до башни", "range": true, "refId": "A"}
+      ],
+      "title": "Бустер: расстояние до башни",
+      "type": "timeseries",
+      "description": "Истинная горизонтальная дистанция до точки захвата. Скорость сближения положительна, когда эта дистанция убывает."
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "accMS2", "color": {"mode": "palette-classic"}}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 217},
+      "id": 322,
+      "options": {"legend": {"displayMode": "table", "placement": "bottom", "showLegend": true}, "tooltip": {"mode": "multi", "sort": "none"}},
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "rocket_booster_grid_fin_accel_toward_tower_mps2", "legendFormat": "рули: фактически", "range": true, "refId": "A"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "rocket_booster_grid_fin_command_toward_tower_mps2", "legendFormat": "рули: команда", "range": true, "refId": "B"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "rocket_booster_engine_accel_toward_tower_mps2", "legendFormat": "двигатели: фактически", "range": true, "refId": "C"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "rocket_booster_engine_command_toward_tower_mps2", "legendFormat": "двигатели: команда", "range": true, "refId": "D"}
+      ],
+      "title": "Бустер: боковое ускорение к башне",
+      "type": "timeseries",
+      "description": "Положительное значение направлено к башне, отрицательное — от башни. Показаны отдельные команды и фактические вклады рулей и тяги; сопротивление корпуса сюда не входит."
     }
   ],
   "refresh": "1s",

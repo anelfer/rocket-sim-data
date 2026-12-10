@@ -46,6 +46,10 @@ const (
 	// landingAbortGuidance — терминальное наведение подряд не находит
 	// решения: задача посадки в эту точку неразрешима.
 	landingAbortGuidance
+
+	landingAbortCaptureCorridor
+	landingAbortCaptureTimeout
+	landingAbortCaptureLink
 )
 
 func (r landingAbortReason) String() string {
@@ -58,6 +62,12 @@ func (r landingAbortReason) String() string {
 		return "не собрать терминальную группу камер"
 	case landingAbortGuidance:
 		return "терминальное наведение не находит решения"
+	case landingAbortCaptureCorridor:
+		return "выход из безопасного коридора захвата"
+	case landingAbortCaptureTimeout:
+		return "истекло время попытки захвата"
+	case landingAbortCaptureLink:
+		return "потеряна навигационная связь с башней"
 	}
 	return "штатно"
 }
@@ -129,7 +139,7 @@ func (b *Booster) updateLandingAbort(nav orbit.NavState) {
 	if b.abortReason != landingAbortNone {
 		return
 	}
-	if b.phase != BoosterCoast && b.phase != BoosterLandingBurn {
+	if b.phase != BoosterCoast && !b.landingPoweredPhase() {
 		return
 	}
 	if nav.Altitude <= landingAbortMinAltitude {
@@ -202,7 +212,7 @@ func (b *Booster) landingAbortReason(nav orbit.NavState) landingAbortReason {
 	// Камеры. Терминальная группа — последняя в посадочной
 	// последовательности; если живых камер меньше, гасить снижение у самой
 	// воды будет нечем.
-	terminal := landingEngineSequence[len(landingEngineSequence)-1]
+	terminal := b.terminalLandingEngineCount()
 
 	// Пауза удержания высоты — не потеря камер. В режиме импульсного
 	// зависания (updateHoverPulse) камеры гасятся ПО КОМАНДЕ, потому что их
@@ -212,7 +222,7 @@ func (b *Booster) landingAbortReason(nav orbit.NavState) landingAbortReason {
 	// «не собрать терминальную группу камер» на высоте 75 м при снижении
 	// 0 м/с и остатке 37.8 т, то есть у полностью исправной ступени,
 	// висящей ровно так, как задумано.
-	if b.phase == BoosterLandingBurn && !b.hoverPaused {
+	if b.landingPoweredPhase() && !b.hoverPaused {
 		if live := b.propulsion.Commissioned - b.propulsion.EnginesOut; live < terminal {
 			return landingAbortEngines
 		}
@@ -237,7 +247,7 @@ func (b *Booster) landingAbortReason(nav orbit.NavState) landingAbortReason {
 	// добавить камер уже нельзя, и посадка на башню перестала быть
 	// достижимой — независимо от того, что показывает прогноз розжига
 	// (он считает импульс от группы 13, а летим мы уже не на ней).
-	if b.phase == BoosterLandingBurn && b.propulsion.Commissioned > 0 {
+	if b.landingPoweredPhase() && b.propulsion.Commissioned > 0 {
 		_, aMax := b.groupAccelEnvelope(nav, b.propulsion.Commissioned)
 		if b.landingStoppingMargin(nav, aMax) < 0 {
 			return landingAbortUnreachable
@@ -280,6 +290,10 @@ func (b *Booster) landingAbortReason(nav orbit.NavState) landingAbortReason {
 // скорость приходится меньше, а не больше), и самый безопасный: траектория
 // после отказа от посадки не проходит над стартовым комплексом.
 func (b *Booster) declareLandingAbort(nav orbit.NavState, reason landingAbortReason) {
+	if b.phase == BoosterFinalDivert && b.captureStaging {
+		b.abandonCapture(nav, reason)
+		return
+	}
 	b.abortReason = reason
 	b.abortAt = b.elapsed
 
@@ -292,10 +306,9 @@ func (b *Booster) declareLandingAbort(nav orbit.NavState, reason landingAbortRea
 	// окажусь», и единственное требование к этому месту — быть не ближе
 	// разрешённого удаления от площадки.
 	here := physics.ECIToECEF(nav.Position, b.elapsed)
-	radius := b.Config.Diameter / 2
 	if impact, ft, ok := predictImpact(nav.Position, nav.Velocity,
-		b.dryMass()+b.state.FuelMass, math.Pi*radius*radius,
-		b.Config.FirstStageLength*b.Config.Diameter,
+		b.dryMass()+b.state.FuelMass, b.aeroFrontalArea(2.0),
+		b.aeroSideArea(),
 		b.coastAngleOfAttack(nav)); ok {
 		here = physics.ECIToECEF(impact, b.elapsed+ft)
 	}
@@ -326,4 +339,81 @@ func (b *Booster) declareLandingAbort(nav orbit.NavState, reason landingAbortRea
 		b.elapsed, reason, nav.Altitude, -nav.RadialVelocity,
 		b.propulsion.PropellantMass()/1000,
 		math.Min(away.Norm(), landingAbortDivertRange))
+}
+
+// abandonCapture ends a low-altitude approach. The remaining impulse controls
+// descent to the surface without position feedback to the tower.
+func (b *Booster) abandonCapture(nav orbit.NavState, reason landingAbortReason) {
+	along, _, _ := b.tower.decompose(nav.Position, b.elapsed)
+	alongSpeed := physics.ECIToECEF(nav.GroundRelativeVelocity, b.elapsed).Dot(b.tower.along)
+	b.missedCaptureOverflight = along > -b.towerClearanceEdge() && alongSpeed < -b.tower.MaxHorizontal
+	b.phase = BoosterCatchMissed
+	b.abortReason = reason
+	b.abortAt = b.elapsed
+	b.abortTarget = physics.ECIToGeodetic(nav.Position, b.elapsed)
+	b.abortTarget.Altitude = b.launchTarget.Altitude
+	b.plan.Decision = landingAborted
+	b.plan.Reason = reason
+	b.gfold.valid = false
+	b.terminalLateralAccelCmd = physics.Vec3{}
+	log.Printf("🚫 Захват отменён на T+%.1f с: %s. Высота %.0f м, горизонтальная скорость %.1f м/с",
+		b.elapsed, reason, nav.Altitude, landingHorizontalVelocity(nav).Norm())
+}
+
+// towerClearanceEdge includes the hull radius on either side of the tower.
+func (b *Booster) towerClearanceEdge() float64 {
+	return b.tower.TowerWidth/2 + b.tower.BodyRadius
+}
+
+func (b *Booster) towerOverflightHeight() float64 {
+	return b.tower.TowerHeight + b.tower.BodyRadius + 3
+}
+
+func (b *Booster) missedCaptureVerticalAccel(nav orbit.NavState, descent, weightAccel float64) float64 {
+	const responseTime = 0.5
+	const contactSpeed = 2.0
+
+	if b.missedCaptureOverflight {
+		// Carry the existing horizontal motion past the tower above its top.
+		target := physics.Clamp(0.7*(nav.Altitude-b.towerOverflightHeight()), -10, captureDescentMaxSpeed)
+		return math.Max(weightAccel+(descent-target)*1.4, 0)
+	}
+
+	_, available := b.groupAccelEnvelope(nav, b.propulsion.Commissioned)
+	braking := physics.Clamp(0.65*available, 0, 2.4)
+	height := math.Max(nav.Altitude-math.Max(descent, 0)*responseTime, 0)
+	brakingSpeed := math.Sqrt(contactSpeed*contactSpeed + 2*braking*height)
+	target := math.Min(captureDescentMaxSpeed, brakingSpeed)
+	feedforward := 0.0
+	if brakingSpeed <= target && descent > 0 {
+		feedforward = braking * descent / brakingSpeed
+	}
+	return math.Max(weightAccel+(descent-target)*1.2+feedforward, 0)
+}
+
+func (b *Booster) updateMissedCaptureEngines(nav orbit.NavState, dt float64) {
+	if b.missedCaptureOverflight {
+		const maxOverflightTime = 12.0
+		along, _, _ := b.tower.decompose(nav.Position, b.elapsed)
+		if along > -b.towerClearanceEdge() && b.elapsed-b.abortAt < maxOverflightTime {
+			// Hold the larger group while acquiring clearance. Once above
+			// the tower and rising, reduce thrust to avoid climbing on its floor.
+			if nav.Altitude >= b.towerOverflightHeight() && nav.RadialVelocity > 0 {
+				b.updateLandingEngineGroup(nav, dt)
+			}
+			return
+		}
+		b.missedCaptureOverflight = false
+	}
+	b.updateLandingEngineGroup(nav, dt)
+	if nav.RadialVelocity <= 0 || b.propulsion.Commissioned <= 0 {
+		return
+	}
+	// If the lowest throttle is still making the stage climb, end the
+	// powered descent. This is a terminal state with no relight.
+	minimum, _ := b.groupAccelEnvelope(nav, b.propulsion.Commissioned)
+	if minimum > 0 {
+		b.setEngineGroup(0)
+		log.Printf("Двигатели выключены на T+%.1f с: минимальная тяга не позволяет снижаться после отмены захвата", b.elapsed)
+	}
 }

@@ -385,8 +385,12 @@ func phaseEventKind(phase string) string {
 		return "boostback-start"
 	case "Coast":
 		return "boostback-end"
-	case "Landing Burn":
+	case "Landing Burn", "Final Divert":
 		return "landing-burn"
+	case "Caught":
+		return "caught"
+	case "Catch Missed":
+		return "catch-missed"
 	case "Splashdown":
 		return "touchdown"
 	case "Destroyed":
