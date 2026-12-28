@@ -12,6 +12,9 @@ rocket-simulator
 # Output of the go coverage tool
 *.out
 
+# Local trajectory export from the README example
+/trajectory.json
+
 # IDE
 .idea/
 .vscode/

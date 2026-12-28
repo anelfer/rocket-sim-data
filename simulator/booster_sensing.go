@@ -10,62 +10,34 @@ import (
 	"rocketTelemetrySim/simulator/orbit"
 	"rocketTelemetrySim/simulator/orbit/sensing"
 	"rocketTelemetrySim/simulator/physics"
-	"rocketTelemetrySim/simulator/propulsion"
 )
 
 // -----------------------------------------------------------------------------
 // Навигация первой ступени по показаниям приборов.
 //
-// Ровно та же схема, что уже работает у корабля (Simulation.step,
-// sensedNavState), перенесённая на бустер: канал положения и канал скорости
-// в ECI, канал ориентации и канал остатка топлива. Настройки каналов взяты
-// БЕЗ изменений (sensing.DefaultPositionSensor и соседние) — это то же самое
-// приборное хозяйство того же носителя, и заводить бустеру собственные,
-// более удобные характеристики значило бы подгонять условия задачи под
-// ответ.
-//
-// Что остаётся истинным и почему:
-//
-//   - масса, удельный импульс, число зажжённых камер, время — это не
-//     измерения, а внутренний учёт борта (заправка минус проинтегрированный
-//     расход, паспорт двигателя, собственная команда, бортовые часы);
-//   - вся физика — интегрирование, аэродинамический момент, проверка
-//     касания воды, промах в точке касания. Промах особенно: он и есть
-//     оценка работы наведения, и считать его по показаниям того же
-//     наведения значило бы позволить ему поставить себе оценку самому.
+// Бустер ведёт собственное инерциальное счисление со старта. До захвата
+// башней его корректируют показания GNSS, после захвата — относительные
+// измерения башни. Множители ошибок однотипных приборов общие для обеих
+// ступеней. Касание и промах проверяются по физическому состоянию ступени.
 // -----------------------------------------------------------------------------
 
-// boosterSensorStreamSalt — произвольная, но ФИКСИРОВАННАЯ добавка, которой
-// поток шума приборов бустера разводится с потоком приборов корабля из
-// одного и того же зерна. Значение роли не играет, важно лишь чтобы оно не
-// менялось: от него зависит воспроизводимость прогонов.
+// boosterSensorStreamSalt выделяет из instrumentSeed отдельный
+// воспроизводимый поток ошибок датчиков бустера.
 const boosterSensorStreamSalt = 0x9E3779B97F4A7C15
 
 // initSensors создаёт измерительные каналы вместе с бустером, до начала полёта.
-func (b *Booster) initSensors(seed int64, position, velocity physics.Vec3,
+func (b *Booster) initSensors(sensorSeed int64, position, velocity physics.Vec3,
 	orientation physics.Quaternion) {
 
-	// Свой поток шума, разведённый от потока корабля тем же перемешиванием,
-	// что Simulation разводит физику и приборы (см. splitMix64).
-	//
-	// Разводится именно от ЗЕРНА, а не броском общего генератора. Броском
-	// было бы короче на строку, но он сдвигает общую последовательность —
-	// и на том же зерне меняются показания приборов КОРАБЛЯ, который в
-	// этот момент ещё летит. Его траектория поехала бы от появления
-	// бустера, то есть по причине, к нему не относящейся, а
-	// воспроизводимость прогонов по зерну — то, на чём здесь держится
-	// вся диагностика. Ровно то же соображение записано и у самой
-	// Simulation, где sensorRng разводится от seed перемешиванием, а не
-	// броском s.rng.
-	b.sensorRng = rand.New(rand.NewSource(int64(splitMix64(uint64(seed) ^ boosterSensorStreamSalt))))
+	// Отдельный поток не зависит от погоды и от опросов приборов корабля.
+	b.sensorRng = rand.New(rand.NewSource(int64(splitMix64(uint64(sensorSeed) ^ boosterSensorStreamSalt))))
+	m := b.Config.Manual.Effective()
 
-	// Каналы положения и скорости обязаны стартовать УЖЕ показывающими
-	// текущее значение: в момент отделения модуль положения порядка радиуса
-	// Земли, скорости — километры в секунду, и канал, начатый с нуля, первые
-	// секунды показывал бы не отсчёт, а собственный переходный процесс
-	// (см. propulsion.NewSensorAt).
-	b.positionSensor = sensing.NewVectorSensorAt(sensing.DefaultPositionSensor(), position)
-	b.velocitySensor = sensing.NewVectorSensorAt(sensing.DefaultVelocitySensor(), velocity)
+	// На стартовом столе координаты в ECI уже имеют порядок радиуса Земли,
+	// а скорость задаётся её вращением. Начальные значения каналов убирают
+	// переходный процесс от нуля (см. propulsion.NewSensorAt).
+	b.positionSensor = sensing.NewVectorSensorAt(sensing.DefaultPositionSensor().WithErrorScale(m.GNSS), position)
+	b.velocitySensor = sensing.NewVectorSensorAt(sensing.DefaultVelocitySensor().WithErrorScale(m.GNSS), velocity)
 	b.sensedPosition = position
 	b.sensedVelocity = velocity
 	b.navPosition = position
@@ -79,27 +51,22 @@ func (b *Booster) initSensors(seed int64, position, velocity physics.Vec3,
 	// Каналу ориентации прайминг не нужен: его вход — вектор ошибки
 	// относительно самой себя, то есть тождественный ноль (см.
 	// sensing.AttitudeSensor.UpdateWith).
-	b.attitudeSensor = sensing.NewAttitudeSensor(sensing.DefaultAttitudeSensor())
+	b.attitudeSensor = sensing.NewAttitudeSensor(sensing.DefaultAttitudeSensor().WithErrorScale(m.Attitude))
 	b.sensedOrientation = orientation
 
-	// Rate-канал того же гироскопа, отдельный от канала ориентации (см.
-	// sensing.DefaultRateGyroSensor). Праймингом — как позиция/скорость, не
-	// как ориентация: Omega не имеет специальной точки отсчёта «ошибка
-	// относительно себя», ноль был бы законным, но неверным начальным
-	// показанием, если бустер уже наследует вращение связки.
-	b.rateSensor = sensing.NewVectorSensorWithBias(sensing.DefaultRateGyroSensor(),
-		b.attitude.Omega, sensing.GyroTurnOnBiasSigma, b.sensorRng)
+	// Для гироскопа и акселерометра масштабируем также начальное
+	// смещение нуля. Дальнейший дрейф задаётся через WithErrorScale.
+	b.rateSensor = sensing.NewVectorSensorWithBias(sensing.DefaultRateGyroSensor().WithErrorScale(m.Gyro),
+		b.attitude.Omega, sensing.GyroTurnOnBiasSigma*m.Gyro, b.sensorRng)
 	b.sensedOmega = b.attitude.Omega
 
-	// Акселерометр — праймингом на текущее (на этом шаге ещё нулевое)
-	// кажущееся ускорение, тем же приёмом, что и rate-канал: это НАСТОЯЩЕЕ
-	// значение b.apparentAccel в момент вызова, а не произвольный ноль.
-	b.accelSensor = sensing.NewVectorSensorWithBias(sensing.DefaultAccelerometerSensor(),
-		b.apparentAccel, sensing.AccelerometerBiasSigma, b.sensorRng)
+	b.accelSensor = sensing.NewVectorSensorWithBias(sensing.DefaultAccelerometerSensor().WithErrorScale(m.Accelerometer),
+		b.apparentAccel, sensing.AccelerometerBiasSigma*m.Accelerometer, b.sensorRng)
 	b.sensedApparentAccel = b.apparentAccel
 
 	prop := b.propulsion.PropellantMass()
-	b.fuelSensor = propulsion.NewSensorAt(propulsion.DefaultPropellantSensor(prop), prop)
+	b.fuelSensor = newPropellantSensor(prop, m.Propellant)
+	b.fuelLag = propellantLagEstimator{}
 	b.sensedFuelMass = prop
 }
 
@@ -116,8 +83,8 @@ func (b *Booster) updateSensors(dt float64) {
 	}
 	none := control.SensorOverrides{}
 
-	// Перед самими отсчётами — какой канал сейчас работает: бортовой или
-	// лазерная связь с башней.
+	// После разделения проверяем видимость башни. Бортовые приборы
+	// продолжают работать и во время сопровождения.
 	if b.phase != BoosterAttached {
 		b.updateTowerLink()
 	}
@@ -128,9 +95,10 @@ func (b *Booster) updateSensors(dt float64) {
 	b.gnssPosDt += dt
 	b.gnssVelDt += dt
 
-	if v, valid := b.fuelSensor.UpdateWith(b.propulsion.PropellantMass(), dt, b.sensorRng, none); valid {
-		b.sensedFuelMass = v
-	}
+	reading, valid := b.fuelSensor.UpdateWith(b.propulsion.PropellantMass(), dt, b.sensorRng, none)
+	flow := b.propulsion.TotalFuelFlow + b.propulsion.TotalOxFlow
+	b.sensedFuelMass = b.fuelLag.estimate(b.sensedFuelMass, reading, valid && b.fuelSensor.Fresh(),
+		flow, dt, b.fuelSensor.Config.TimeConstant)
 	if m := b.positionSensor.UpdateWith(b.state.Position, dt, b.sensorRng, none); m.Valid {
 		if m.Value != b.lastGNSSPosSample {
 			b.lastGNSSPosSample = m.Value
@@ -159,26 +127,11 @@ func (b *Booster) updateSensors(dt float64) {
 	}
 }
 
-// sensedNavState собирает состояние навигации из ПОКАЗАНИЙ — то, чем
-// распоряжается наведение бустера.
-//
-// Ветер вычисляется в точке показанного датчиком положения, а не истинного:
-// бортовая модель атмосферы видит обстановку там, где, по её мнению,
-// находится ступень. Тот же приём и то же обоснование, что в
-// Simulation.sensedNavState.
-//
-// Масса берётся из бортовой ОЦЕНКИ остатка топлива (sensedFuelMass), а не
-// из истинной массы в баках — тем же прибором (fuelSensor), которым уже
-// пользуется остальное топливное учёта наведения (см. booster_plan.go,
-// booster_ignition.go, booster_abort.go). Располагаемая тяга и удельный
-// импульс остаются истинными: датчика давления в камере, из которого борт
-// мог бы оценивать фактическую тягу, наведение пока не читает нигде (канал
-// в SensorSuite.ChamberPressure существует, но идёт только в телеметрию) —
-// это следующий шаг того же перехода, не сделанный в этом проходе. Время и
-// фаза — бортовые часы и собственный учёт участка полёта, не измерения, и
-// остаются истинными по построению. Остальные поля NewNavState выводит из
-// положения и скорости сама, поэтому высота, скорости, местные оси,
-// скоростной напор и элементы орбиты становятся «показанными» автоматически.
+// sensedNavState передаёт наведению оценки положения и скорости из
+// навигационного фильтра. Ветер вычисляется в оценённой точке полёта.
+// Остаток топлива учитывает задержку датчика и расход между отсчётами
+// (см. propellantLagEstimator). Располагаемую тягу, удельный импульс,
+// время и фазу берём из состояния модели.
 func (b *Booster) sensedNavState(trueNav orbit.NavState, wind env.WindModel) orbit.NavState {
 	position := b.navPosition
 	velocity := b.navVelocity
@@ -212,50 +165,18 @@ func (b *Booster) sensedThrustDirection() physics.Vec3 {
 	return b.attitude.SensedThrustDirection()
 }
 
-// sensedAttitudeIn — углы корпуса в местных осях по показанию гироскопа.
-func (b *Booster) sensedAttitudeIn(frame physics.LocalFrame) physics.Attitude {
-	return b.sensedOrientation.AttitudeIn(frame)
-}
-
 // -----------------------------------------------------------------------------
 // Навигационный фильтр.
 //
-// Отдавать наведению СЫРОЕ показание датчика неправильно, и дело не в
-// аккуратности. Канал положения шумит на пятнадцать метров, канал скорости
-// на метр в секунду, оба отстают на 0.3 с, обновляются раз в 0.1 с и
-// изредка пропадают на полсекунды. Контур посадки работает с постоянной
-// времени в доли секунды, и такой вход он отрабатывает как реальное
-// движение: измерено — скорость касания выросла с 2.3 до 45 м/с при
-// НЕИЗМЕННОМ законе наведения, просто от подстановки сырых показаний
-// вместо истины.
-//
-// На настоящем борту между приборами и наведением всегда стоит навигация:
-// счисление по инерциальным измерениям, поправляемое редкими и шумными
-// внешними отсчётами. Здесь то же самое в простейшей честной форме —
-// фильтр с постоянными коэффициентами (комплементарный):
-//
-//   - счисление: положение и скорость продвигаются по ИЗВЕСТНОМУ борту
-//     ускорению — тяга (борт знает её по давлению в камерах и знает, куда
-//     повёрнут корпус) плюс притяжение. Это быстро и без шума, но копит
-//     ошибку;
-//   - коррекция: результат подтягивается к показаниям приборов с
-//     коэффициентами, заданными полосой фильтра. Это медленно и шумно, но
-//     не копит ошибку.
-//
-// Сумма даёт то, чего нет ни у одного из слагаемых по отдельности:
-// гладкую оценку без накопления ошибки. Ветра и сопротивления счисление не
-// знает — их невязку и снимает коррекция.
+// Фильтр интегрирует измеренное акселерометром кажущееся ускорение
+// с поправкой на оценку смещения нуля и добавляет ускорение свободного
+// падения. В измерение уже входит действие тяги и аэродинамических сил.
+// Накопленную ошибку счисления ограничивают поправки по GNSS или башне.
 // -----------------------------------------------------------------------------
 
-// navFilterBandwidth — полоса навигационного фильтра, рад/с.
-//
-// Выбрана из характеристик самих каналов, а не подбором: канал положения
-// обновляется раз в UpdateInterval=0.1 с и имеет постоянную времени 0.3 с,
-// то есть содержит осмысленную информацию до частот порядка 1/0.3 ≈ 3 рад/с.
-// Фильтр берёт от приборов долю ниже этой границы, оставляя более быстрые
-// движения счислению. Половина рад/с — с запасом ниже и одновременно
-// заметно выше полосы контура наведения (см. gfoldTrack, ω ≤ Bandwidth/5),
-// так что навигация не становится самым медленным звеном.
+// navFilterBandwidth и navTowerFilterBandwidth задают полосу коррекции
+// по GNSS и башне в рад/с. Для GNSS ограничиваем интервал между поправками
+// в секундах и длину вектора невязки по положению (м) и скорости (м/с).
 const (
 	navFilterBandwidth      = 0.65
 	navFilterDamping        = 1.0
@@ -272,21 +193,13 @@ func clampVecNorm(v physics.Vec3, limit float64) physics.Vec3 {
 	return v
 }
 
-// updateNavigation продвигает бесплатформенное инерциальное счисление (БИНС)
-// и выполняет коррекцию по модели наблюдений фильтра Калмана ошибок.
+// updateNavigation обновляет оценку положения и скорости бустера.
+// Для сравнения с GNSS прогноз фильтруется с той же постоянной времени,
+// что и показания приёмника. Так задержка прибора учитывается до расчёта
+// поправки. Новые отсчёты скорости уточняют и смещение акселерометра.
 //
-// Для спутникового канала учитываются два реальных свойства приёмника:
-//  1. Инерционность тракта (TimeConstant = 0.3 с): прогнозируемое наблюдение
-//     h(x̂) пропускает оценку БИНС через звено первого порядка с той же
-//     постоянной времени, поэтому инновация z − h(x̂) свободна от фазового
-//     отставания 0.3·V (~350 м на спуске) даже при перегрузках 5g.
-//  2. Дискретность выдачи (10 Гц) и замирания сигнала: коррекция вносится
-//     только в моменты прихода новой пачки измерений с отбраковкой выбросов
-//     (innovation gating) и онлайн-оценкой смещения нуля акселерометра.
-//
-// При захвате локального радиолазерного канала башни (towerLink) тот же
-// интегратор БИНС плавно переходит на высокополосную относительную коррекцию
-// без разрыва оценки положения и скорости на границе 5 км.
+// Во время сопровождения башней счисление продолжается. Коррекцию вносим
+// по относительным измерениям, когда доступны и положение, и скорость.
 func (b *Booster) updateNavigation(dt float64, specificForce physics.Vec3) {
 	if b.sensorRng == nil || dt <= 0 {
 		return
@@ -434,10 +347,9 @@ func (b *Booster) updateTowerMeasurements(dt float64, overrides control.SensorOv
 		return
 	}
 
-	// The discrete first-order channel lags a constant-velocity ramp by
-	// d*dt/(1-d), where d=exp(-dt/tau). Using the continuous approximation
-	// tau here over-predicted the vehicle by about 20 m at the simulator's
-	// dt=tau=50 ms. Propagate the observation by the exact sampled-data lag.
+	// При постоянной скорости дискретный фильтр отстаёт на d·dt/(1−d),
+	// где d = exp(−dt/τ). При dt = τ = 50 мс задержка равна примерно 29 мс.
+	// Подстановка τ завысила бы поправку положения на 21 м при 1 км/с.
 	tau := b.towerPositionSensor.X.Config.TimeConstant
 	lag := 0.0
 	if tau > 0 {
@@ -482,10 +394,11 @@ func (b *Booster) updateTowerLink() {
 		positionECEF := physics.ECIToECEF(b.state.Position, b.elapsed)
 		groundECI := b.state.Velocity.Sub(physics.CorotatingVelocity(b.state.Position))
 		groundECEF := physics.ECIToECEF(groundECI, b.elapsed)
+		scale := b.Config.Manual.Effective().Tower
 		b.towerPositionSensor = sensing.NewVectorSensorAt(
-			sensing.TowerLinkPositionSensor(), positionECEF.Sub(target))
+			sensing.TowerLinkPositionSensor().WithErrorScale(scale), positionECEF.Sub(target))
 		b.towerVelocitySensor = sensing.NewVectorSensorAt(
-			sensing.TowerLinkVelocitySensor(), groundECEF)
+			sensing.TowerLinkVelocitySensor().WithErrorScale(scale), groundECEF)
 		log.Printf("📡 Бустер взят на сопровождение башней на T+%.1f с: "+
 			"высота %.0f м, до площадки %.0f м — навигация по лазерному каналу",
 			b.elapsed, alt, miss)

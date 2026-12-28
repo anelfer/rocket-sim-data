@@ -10,12 +10,10 @@ import (
 // -----------------------------------------------------------------------------
 // Модель датчика.
 //
-// Шум, дрейф и запаздывание накладываются ТОЛЬКО на выход измерения и никогда
-// не возвращаются в уравнения модели. Это принципиально: физические связи
-// считаются по истинным величинам, поэтому если расход упал, то давление
-// в камере и тяга упадут согласованно, а не разойдутся из-за разного шума.
-//
-// Наблюдатель видит зашумлённую картину, но под ней лежит согласованная физика.
+// Шум, дрейф и запаздывание меняют показания. Физические связи между
+// агрегатами рассчитываются по истинным величинам. Ошибки измерения
+// могут влиять на полёт через обратную связь. Например, регулятор
+// двигателя использует показания датчика оборотов вала.
 // -----------------------------------------------------------------------------
 
 // SensorConfig — характеристики измерительного канала.
@@ -54,6 +52,20 @@ type SensorConfig struct {
 	DropoutDuration float64
 }
 
+// WithErrorScale меняет амплитуду ошибок, сохраняя инерцию и период опроса.
+// Амплитуда выброса уже пропорциональна шуму. При нулевом множителе
+// отключаются также случайные выбросы и пропуски отсчётов.
+func (c SensorConfig) WithErrorScale(scale float64) SensorConfig {
+	c.NoiseFraction *= scale
+	c.NoiseFloor *= scale
+	c.DriftRate *= scale
+	if scale == 0 {
+		c.OutlierRate = 0
+		c.DropoutRate = 0
+	}
+	return c
+}
+
 // DefaultPressureSensor возвращает характеристики датчика давления.
 func DefaultPressureSensor(fullScale float64) SensorConfig {
 	return SensorConfig{
@@ -72,7 +84,7 @@ func DefaultPressureSensor(fullScale float64) SensorConfig {
 // DefaultTemperatureSensor возвращает характеристики термопары.
 //
 // Термопара инерционна: спай прогревается заметно медленнее газа, поэтому
-// постоянная времени на два порядка больше, чем у датчика давления.
+// постоянная времени в 40 раз больше, чем у датчика давления.
 func DefaultTemperatureSensor(fullScale float64) SensorConfig {
 	return SensorConfig{
 		NoiseFraction:   0.002,
@@ -118,17 +130,10 @@ func DefaultSpeedSensor(fullScale float64) SensorConfig {
 	}
 }
 
-// DefaultPropellantSensor возвращает характеристики датчика остатка
-// компонента в баке.
-//
-// В отличие от давления или оборотов, здесь нет прямого физического датчика
-// массы — остаток оценивается по времени работы, перепаду давления наддува
-// или счётчику расхода, и такая оценка инерционна и склонна к систематическому
-// смещению (протечка калибровки, всплески при манёвре), а не к быстрому шуму:
-// отсюда постоянная времени на два порядка больше, чем у датчика давления,
-// и дрейф заметно выше. Именно из-за этой инерционности решения по остатку
-// топлива (MECO, довыведение) не могут опираться на показание один в один —
-// запас всегда рассчитывается так, чтобы пережить умеренную ошибку оценки.
+// DefaultPropellantSensor моделирует косвенную оценку суммарной массы
+// горючего и окислителя, кг. При расходовании топлива инерция канала
+// и удержание отсчёта между опросами завышают показание. Это запаздывание
+// сохраняется и при нулевом множителе случайных ошибок.
 func DefaultPropellantSensor(fullScale float64) SensorConfig {
 	return SensorConfig{
 		NoiseFraction:   0.003,
@@ -153,7 +158,11 @@ type Sensor struct {
 	sinceRead  float64 // время с последнего обновления
 	dropoutFor float64 // остаток времени пропадания связи
 	valid      bool
+	fresh      bool // на последнем шаге выдан новый отсчёт
 }
+
+// Fresh отличает новое измерение от удержания прошлого между опросами.
+func (s *Sensor) Fresh() bool { return s.fresh }
 
 // NewSensor создаёт датчик.
 //
@@ -206,13 +215,13 @@ func (s *Sensor) Update(trueValue, dt float64, rng *rand.Rand) (float64, bool) {
 // UpdateWith пропускает величину через датчик с учётом ручных воздействий
 // на измерительный тракт.
 //
-// Воздействия на датчик не меняют физику: они меняют только то, что видит
-// оператор. Замороженный датчик продолжает отдавать последнее показание,
-// пока агрегат живёт своей жизнью, — именно так выглядит настоящий отказ
-// измерительного канала.
+// Замороженный канал выдаёт последнее доступное показание оператору
+// и регулятору. При этом Fresh возвращает false. Отключённый канал
+// сообщает об отсутствии данных.
 func (s *Sensor) UpdateWith(trueValue, dt float64, rng *rand.Rand,
 	ov control.SensorOverrides) (float64, bool) {
 
+	s.fresh = false
 	if ov.Dead {
 		return 0, false
 	}
@@ -254,12 +263,18 @@ func (s *Sensor) UpdateWith(trueValue, dt float64, rng *rand.Rand,
 		return 0, false
 	}
 
-	// Ограниченная частота обновления: между опросами отдаётся то же значение.
-	s.sinceRead += dt
-	if s.valid && cfg.UpdateInterval > 0 && s.sinceRead < cfg.UpdateInterval {
-		return s.held, true
+	// Дробную часть периода переносим на следующий шаг. Допуск в долях
+	// периода не даёт сумме десяти шагов по 0,05 с пропустить опрос на 0,5 с.
+	if s.valid && cfg.UpdateInterval > 0 {
+		s.sinceRead += dt
+		periods := math.Floor(s.sinceRead/cfg.UpdateInterval + 1e-12)
+		if periods == 0 {
+			return s.held, true
+		}
+		s.sinceRead = math.Max(0, s.sinceRead-periods*cfg.UpdateInterval)
+	} else {
+		s.sinceRead = 0
 	}
-	s.sinceRead = 0
 
 	value := s.filtered + s.drift
 
@@ -276,10 +291,12 @@ func (s *Sensor) UpdateWith(trueValue, dt float64, rng *rand.Rand,
 
 	s.held = value
 	s.valid = true
+	s.fresh = true
 	return value, true
 }
 
-// Reset возвращает датчик в исходное состояние.
+// Reset очищает показания, накопленный дрейф и начальное смещение.
+// Конфигурация канала сохраняется.
 func (s *Sensor) Reset() {
 	s.filtered = 0
 	s.held = 0
@@ -287,6 +304,7 @@ func (s *Sensor) Reset() {
 	s.sinceRead = 0
 	s.dropoutFor = 0
 	s.valid = false
+	s.fresh = false
 }
 
 // -----------------------------------------------------------------------------
@@ -334,14 +352,25 @@ func NewSensorSuite(nominalChamberPressure float64) *SensorSuite {
 	}
 }
 
-// Reset сбрасывает все каналы.
-func (s *SensorSuite) Reset() {
-	for _, sensor := range []*Sensor{
+func (s *SensorSuite) channels() []*Sensor {
+	return []*Sensor{
 		s.ChamberPressure, s.FuelPumpOutlet, s.OxPumpOutlet,
 		s.FuelPumpInlet, s.OxPumpInlet, s.FuelFlow, s.OxFlow,
 		s.ShaftSpeed, s.TurbineTemp, s.BearingTemp, s.WallTemp,
 		s.CoolantOutlet, s.TankFuelPressure, s.TankOxPressure, s.Vibration,
-	} {
+	}
+}
+
+// ScaleErrors задаёт разброс измерений при сборке двигателя.
+func (s *SensorSuite) ScaleErrors(scale float64) {
+	for _, sensor := range s.channels() {
+		sensor.Config = sensor.Config.WithErrorScale(scale)
+	}
+}
+
+// Reset сбрасывает все каналы.
+func (s *SensorSuite) Reset() {
+	for _, sensor := range s.channels() {
 		sensor.Reset()
 	}
 }

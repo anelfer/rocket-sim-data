@@ -2,6 +2,8 @@ package propulsion
 
 import (
 	"math"
+	"math/rand"
+	"slices"
 
 	"rocketTelemetrySim/simulator/physics"
 )
@@ -142,6 +144,18 @@ type TankTelemetry struct {
 	PressurantValve    float64 `json:"pressurantValve"`    // 0…1
 }
 
+// PanelTelemetry обновляет приборы отделившейся ступени. Копии двигателя
+// и камеры оставляют генератор регулятора оборотов и рабочую частоту
+// пульсаций нетронутыми. Сами датчики сохраняют историю между отсчётами.
+func (e Engine) PanelTelemetry(dt float64, rng *rand.Rand) EngineTelemetry {
+	e.sensorRng = rng
+	if e.Detailed {
+		chamber := *e.Chamber
+		e.Chamber = &chamber
+	}
+	return e.Telemetry(dt, e.Detailed)
+}
+
 // Telemetry собирает снимок состояния двигателя.
 //
 // dt нужен для модели датчиков: она вносит запаздывание и ограничивает
@@ -249,7 +263,8 @@ func (e *Engine) Telemetry(dt float64, withSpectrum bool) EngineTelemetry {
 	}
 
 	if withSpectrum && e.Detailed {
-		t.Spectrum = ch.Spectrum()
+		// Анализатор переиспользует буфер на следующем такте.
+		t.Spectrum = slices.Clone(ch.Spectrum())
 	}
 
 	// Показания приборов: истинные величины проходят через модель датчиков.

@@ -93,10 +93,7 @@ func TestForwardAndAftSurfacesOpposeEachOther(t *testing.T) {
 	}
 }
 
-// TestSurfaceTorqueUsesDynamicLeverFromCoM — регрессия на баг с
-// фиксированным Arm.X у решётчатых рулей (GridFins): поверхность с
-// PositionFromNose обязана считать момент как (PositionFromNose−comFromNose)
-// × F, а не игнорировать comFromNose.
+// Станции отсчитаны от носа к хвосту, ось +X направлена к носу.
 func TestSurfaceTorqueUsesDynamicLeverFromCoM(t *testing.T) {
 	s := ControlSurface{
 		Name: "fin", Area: 15, PositionFromNose: 40,
@@ -110,17 +107,16 @@ func TestSurfaceTorqueUsesDynamicLeverFromCoM(t *testing.T) {
 
 	for _, com := range []float64{0, 20, 39, 40, 41, 60} {
 		got := s.Torque(0, air, q, mach, com)
-		wantArm := Vec3{X: 40 - com}
+		wantArm := Vec3{X: com - 40}
 		want := wantArm.Cross(f)
 		if math.Abs(got.Y-want.Y) > 1e-6*math.Max(1, math.Abs(want.Y)) {
-			t.Errorf("com=%.0f: torque.Y=%.4f, ожидание (r_fin-r_COM)×F=%.4f", com, got.Y, want.Y)
+			t.Errorf("com=%.0f: torque.Y=%.4f, ожидание arm×F=%.4f", com, got.Y, want.Y)
 		}
 	}
 }
 
 // TestSurfaceTorqueSignFlipsWhenCoMCrossesFin — если CoM проходит физическую
-// позицию руля, плечо и, следовательно, момент обязаны сменить знак: до
-// этого момента руль "спереди" CoM, после — "сзади".
+// позицию руля, плечо и момент меняют знак.
 func TestSurfaceTorqueSignFlipsWhenCoMCrossesFin(t *testing.T) {
 	s := ControlSurface{
 		Name: "fin", Area: 15, PositionFromNose: 40,
@@ -133,11 +129,10 @@ func TestSurfaceTorqueSignFlipsWhenCoMCrossesFin(t *testing.T) {
 	before := s.Torque(0, air, q, mach, 30) // CoM перед рулём (30 < 40)
 	after := s.Torque(0, air, q, mach, 50)  // CoM позади руля (50 > 40)
 
-	if before.Y == 0 || after.Y == 0 {
-		t.Fatalf("нулевой момент в тесте на смену знака: before=%.4f after=%.4f", before.Y, after.Y)
-	}
-	if before.Y*after.Y >= 0 {
-		t.Errorf("момент не сменил знак при переходе CoM через позицию руля: before=%.4f after=%.4f", before.Y, after.Y)
+	// Сила вдоль +Z даёт положительный момент вокруг Y за центром
+	// масс и отрицательный впереди него.
+	if before.Y <= 0 || after.Y >= 0 {
+		t.Errorf("неверный знак момента: before=%.4f after=%.4f", before.Y, after.Y)
 	}
 }
 
@@ -187,7 +182,7 @@ func TestForceAndTorqueUsesSameForce(t *testing.T) {
 		t.Errorf("ForceAndTorque вернул другую силу: %v, ожидалось Force()=%v", gotForce, wantForce)
 	}
 
-	wantArm := Vec3{X: 40 - comFromNose}
+	wantArm := Vec3{X: comFromNose - 40}
 	wantTorque := wantArm.Cross(wantForce)
 	if math.Abs(gotTorque.Y-wantTorque.Y) > 1e-6*math.Max(1, math.Abs(wantTorque.Y)) {
 		t.Errorf("момент не равен arm×F: got=%v, want=%v", gotTorque, wantTorque)

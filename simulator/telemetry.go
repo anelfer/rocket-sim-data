@@ -361,6 +361,7 @@ func (s *Simulation) buildTelemetryLocked() Telemetry {
 	t.Booster = boosterTelemetry(s.booster, s.elapsed)
 
 	t.Propulsion = s.buildPropulsionTelemetry()
+	s.updateBoosterReadingsLocked(t.Propulsion)
 
 	// Аэродинамические поверхности: положение каждой, факт выпуска
 	// и располагаемый момент. На активном участке список пуст.

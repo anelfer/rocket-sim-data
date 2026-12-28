@@ -107,6 +107,7 @@ async function loadOptions() {
   const r = await fetch('/api/trajectory/runs');
   if (!r.ok) return;
   const d = await r.json();
+  if (d.current?.weatherSeed != null) document.getElementById('tj-seed').value = d.current.weatherSeed;
   fillSelect('tj-profile', d.profiles, d.current && d.current.profile);
   fillSelect('tj-mission', d.missions, d.current && d.current.mission);
 }

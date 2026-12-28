@@ -43,9 +43,8 @@ type ControlSurface struct {
 	// PositionFromNose — физическая позиция аэродинамического центра
 	// поверхности вдоль продольной оси корпуса, м от носа. Ненулевое
 	// значение переключает Torque()/UpdateTorque()/PitchAuthority() на
-	// динамическое продольное плечо (PositionFromNose − текущий CoM от
-	// носа), а не на застывшее Arm.X, — так плечо не отстаёт, когда CoM
-	// смещается.
+	// динамическое продольное плечо. Станции отсчитываются от носа к хвосту,
+	// а ось +X корпуса направлена к носу, поэтому X = comFromNose − PositionFromNose.
 	//
 	// Нулевое значение (по умолчанию, как у плавников корабля, ShipFlaps)
 	// сохраняет прежнее поведение: Arm.X — уже готовое, один раз посчитанное
@@ -144,8 +143,8 @@ func (s ControlSurface) Force(deflection float64, airBody Vec3,
 //
 // comFromNose — положение центра масс от носа, м, на этот такт. Учитывается
 // только если у поверхности задан PositionFromNose (см. поле): тогда
-// продольное плечо — это (PositionFromNose − comFromNose), а не
-// зафиксированное когда-то Arm.X. Без PositionFromNose (плавники корабля)
+// продольное плечо положительно для руля впереди центра масс.
+// Без PositionFromNose (плавники корабля)
 // comFromNose не используется вовсе, поведение не меняется.
 func (s ControlSurface) ForceAndTorque(deflection float64, airBody Vec3,
 	dynamicPressure, mach, comFromNose float64) (force, torque Vec3) {
@@ -153,7 +152,7 @@ func (s ControlSurface) ForceAndTorque(deflection float64, airBody Vec3,
 	force = s.Force(deflection, airBody, dynamicPressure, mach)
 	arm := s.Arm
 	if s.PositionFromNose != 0 {
-		arm.X = s.PositionFromNose - comFromNose
+		arm.X = comFromNose - s.PositionFromNose
 	}
 	return force, arm.Cross(force)
 }

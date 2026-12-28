@@ -50,6 +50,7 @@ func registerControlRoutes(r *mux.Router) {
 	// Обводы носителя для развёртки и заправка перед пуском.
 	r.HandleFunc("/api/vehicle/layout", layoutHandler).
 		Methods(http.MethodGet, http.MethodOptions)
+	r.HandleFunc("/api/vehicle/settings", settingsHandler).Methods(http.MethodGet, http.MethodPost, http.MethodOptions)
 	r.HandleFunc("/api/vehicle/load", loadHandler).
 		Methods(http.MethodGet, http.MethodPost, http.MethodOptions)
 
@@ -345,8 +346,10 @@ func loadHandler(w http.ResponseWriter, r *http.Request) {
 
 // fuelLoadView описывает заправку в долях и тоннах.
 func fuelLoadView() map[string]any {
-	nominal, cfg := currentProfile().Config(), currentConfig()
-	load := fuelLoads()
+	l, m := nextLaunch()
+	p, _ := vehicle.ProfileByID(l.Profile)
+	nominal, cfg := p.Config(), l.config(m)
+	load := l.FuelLoad
 
 	stage := func(i int, planned, full vehicle.StageConfig) map[string]any {
 		return map[string]any{
@@ -361,9 +364,7 @@ func fuelLoadView() map[string]any {
 
 	// Стартовая масса и тяговооружённость пересчитываются здесь же: оператор
 	// должен видеть, что делает с ракетой недолив, ещё до нажатия «Пуск».
-	mass := cfg.FirstStage.DryMass + cfg.FirstStage.FuelMass +
-		cfg.SecondStage.DryMass + cfg.SecondStage.FuelMass +
-		cfg.PayloadMass + cfg.FairingMass
+	mass := cfg.LiftoffMass()
 	thrust := cfg.FirstStage.SeaLevelThust * cfg.FirstStage.EngineCount
 
 	return map[string]any{

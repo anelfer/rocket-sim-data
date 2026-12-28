@@ -116,6 +116,11 @@ type Simulation struct {
 	orbitReached bool
 	throttleCmd  float64
 
+	// Приборы отделившейся ступени опрашивает только сборщик телеметрии.
+	boosterReadings PropulsionTelemetry
+	boosterReadAt   float64
+	boosterReadRNG  *rand.Rand
+
 	// orbitCorrectionBurn сообщает, что двигатели сейчас работают по
 	// собственному решению автоматики поддержания орбиты (maintainOrbit),
 	// а не по команде оператора.
@@ -145,11 +150,10 @@ type Simulation struct {
 	// wind — профиль ветра, разыгранный один раз на весь полёт.
 	wind env.WindModel
 
-	// dispersion — отклонения характеристик от номинала для этого пуска.
+	// dispersion — отклонение плотности атмосферы.
 	dispersion Dispersion
 
-	// seed — зерно генератора. Один и тот же seed даёт побитово одинаковый
-	// полёт, что позволяет воспроизвести любой прогон.
+	// seed — зерно погоды.
 	seed int64
 
 	// liveTraj — запись траектории ИДУЩЕГО прогона (trajectory_live.go).
@@ -228,11 +232,10 @@ type Simulation struct {
 	// момент, в том числе спустя часы после остановки прогона.
 	haltedAt time.Time
 
-	// fuelSensor — датчик остатка горючего первой ступени. Настоящего
-	// датчика массы не существует физически (см. DefaultPropellantSensor);
-	// это единственное измерение, от которого зависит решение о выключении
-	// двигателей по остатку топлива (shouldMECO) — оно не должно судить
-	// по истинной массе в баке, которую в реальности борт не знает.
+	// fuelSensor оценивает суммарный остаток горючего и окислителя
+	// активной ступени. При отделении корабль получает свой датчик.
+	// Для MECO порог резерва учитывает расход и задержку измерения
+	// (см. mecoReserveThreshold).
 	fuelSensor *propulsion.Sensor
 
 	// sensedFuelMass — последнее достоверное показание fuelSensor, кг.
@@ -274,85 +277,48 @@ type Simulation struct {
 	rateSensor           *sensing.VectorSensor
 	lastValidSensedOmega physics.Vec3
 
-	// sensorRng — отдельный генератор для шума всех измерительных каналов
-	// (двигательные датчики, остаток топлива, навигация). Не общий с rng:
-	// иначе изменение характеристик датчика (число каналов, частота
-	// обновления) сдвигало бы поток rng и меняло бы саму физическую
-	// траекторию полёта — шум измерения не должен возвращаться в модель
-	// даже косвенно, через общий генератор.
+	// sensorRng задаёт ошибки навигации и оценки остатка топлива связки,
+	// после разделения — корабля. У бустера и датчиков двигателей свои
+	// генераторы. Частота опроса приборов не меняет последовательность
+	// случайных возмущений двигателей.
 	sensorRng *rand.Rand
 
-	rng  *rand.Rand
-	stop chan struct{}
-	done chan struct{}
+	rng      *rand.Rand
+	eventRng *rand.Rand
+	stop     chan struct{}
+	done     chan struct{}
 }
 
-// Dispersion — отклонения характеристик носителя от номинала.
-//
-// Ни один реальный пуск не совпадает с номиналом: тяга двигателей отличается
-// от паспортной, плотность атмосферы в день пуска отличается от стандартной,
-// заправка выполняется с допуском. Без этих разбросов все прогоны симулятора
-// совпадают побитово, и статистику по выведению собрать невозможно.
-type Dispersion struct {
-	// ThrustFactor — множитель тяги, около 1.
-	ThrustFactor float64
+// Dispersion is the atmospheric variation applied to the entire flight.
+type Dispersion struct{ DensityFactor float64 }
 
-	// ISPFactor — множитель удельного импульса, около 1.
-	ISPFactor float64
+func NominalDispersion() Dispersion { return Dispersion{DensityFactor: 1} }
 
-	// DensityFactor — множитель плотности атмосферы, около 1.
-	DensityFactor float64
-
-	// DryMassDelta — отклонение сухой массы, кг.
-	DryMassDelta float64
-
-	// FuelMassFactor — множитель заправки, около 1.
-	FuelMassFactor float64
-}
-
-// NominalDispersion возвращает нулевые отклонения.
-func NominalDispersion() Dispersion {
-	return Dispersion{
-		ThrustFactor:   1,
-		ISPFactor:      1,
-		DensityFactor:  1,
-		FuelMassFactor: 1,
-	}
-}
-
-// RandomDispersion разыгрывает отклонения по типичным допускам.
 func RandomDispersion(rng *rand.Rand) Dispersion {
-	return Dispersion{
-		// Тяга двигателя воспроизводится примерно с точностью 0.5 %.
-		ThrustFactor: 1 + rng.NormFloat64()*0.005,
-		// Удельный импульс — 0.3 %.
-		ISPFactor: 1 + rng.NormFloat64()*0.003,
-		// Плотность атмосферы в конкретный день отличается от стандартной
-		// на единицы процентов, в термосфере — заметно сильнее.
-		DensityFactor: 1 + rng.NormFloat64()*0.04,
-		// Точность взвешивания конструкции — сотни килограммов.
-		DryMassDelta: rng.NormFloat64() * 150,
-		// Заправка выполняется с допуском 0.2 %.
-		FuelMassFactor: 1 + rng.NormFloat64()*0.002,
-	}
+	// Keep the same density for previously recorded weather seeds. The
+	// legacy sampler consumed two normal draws before sampling density.
+	rng.NormFloat64()
+	rng.NormFloat64()
+	return Dispersion{DensityFactor: 1 + rng.NormFloat64()*0.04}
 }
 
-// NewSimulation создаёт симуляцию с конфигурацией Falcon 9 и случайным seed.
+// Independent of weather. The same instruments and engines start with
+// the same stochastic inputs on every run, including after Reset.
+const instrumentSeed int64 = 0x494e5354
+
+// NewSimulation создаёт симуляцию Falcon 9 со случайной погодой.
 func NewSimulation() *Simulation {
 	return NewSimulationWithSeed(vehicle.Falcon9Config(), DefaultTimeConfig(), time.Now().UnixNano())
 }
 
 // NewSimulationWithConfig создаёт симуляцию с заданной конфигурацией
-// и случайным seed.
+// и случайной погодой.
 func NewSimulationWithConfig(cfg vehicle.Config, tc TimeConfig) *Simulation {
 	return NewSimulationWithSeed(cfg, tc, time.Now().UnixNano())
 }
 
-// NewSimulationWithSeed создаёт симуляцию с заданным зерном генератора.
-//
-// Один и тот же seed полностью определяет полёт: профиль ветра, отклонения
-// характеристик от номинала, начальную закрутку ступени при разделении
-// и моменты отказов двигателей. Это позволяет воспроизвести любой прогон.
+// NewSimulationWithSeed selects wind and atmospheric density only.
+// Replays also require the same vehicle settings, time step and controls.
 func NewSimulationWithSeed(cfg vehicle.Config, tc TimeConfig, seed int64) *Simulation {
 	s := &Simulation{
 		Config:    cfg,
@@ -371,17 +337,15 @@ func NewSimulationWithSeed(cfg vehicle.Config, tc TimeConfig, seed int64) *Simul
 	return s
 }
 
-// Seed возвращает зерно генератора этого прогона.
+// Seed возвращает зерно, по которому заданы ветер и плотность атмосферы.
 func (s *Simulation) Seed() int64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.seed
 }
 
-// splitMix64 — детерминированное перемешивание 64-битного числа (алгоритм
-// SplitMix64). Нужно только для того, чтобы развести из одного seed два
-// независимых, но воспроизводимых потока ГСЧ — физику и шум датчиков, — не
-// расходуя ни одного броска ни одного из этих потоков.
+// splitMix64 выводит начальные значения для отдельных генераторов
+// приборов и двигателей из фиксированной константы и кода подсистемы.
 func splitMix64(x uint64) uint64 {
 	x += 0x9E3779B97F4A7C15
 	z := x
@@ -396,25 +360,14 @@ func splitMix64(x uint64) uint64 {
 func (s *Simulation) initState() {
 	cfg := s.Config
 
-	// Генератор пересоздаётся от того же зерна, поэтому Reset даёт в точности
-	// тот же полёт: тот же ветер, те же отклонения, те же отказы.
-	s.rng = rand.New(rand.NewSource(s.seed))
-
-	// Записанная трасса относится к прошлому прогону: с возвратом к T+0 она
-	// теряет смысл и очищается вместе с остальным состоянием.
 	s.liveTraj.reset()
-
-	// sensorRng разводится от того же seed чистым арифметическим
-	// перемешиванием (splitMix64), а не броском s.rng: если бы для этого
-	// понадобился хотя бы один вызов s.rng.Int63(), сама эта развязка
-	// сдвинула бы поток s.rng на один бросок и заново испортила
-	// воспроизводимость прежних сидов. Перемешивание детерминировано:
-	// тот же seed всегда даёт тот же поток шума датчиков, но он не пересекается
-	// с потоком физической случайности.
-	s.sensorRng = rand.New(rand.NewSource(int64(splitMix64(uint64(s.seed)))))
-
-	s.wind = env.NewWindProfile(s.rng)
-	s.dispersion = RandomDispersion(s.rng)
+	weather := rand.New(rand.NewSource(s.seed))
+	s.wind = env.NewWindProfile(weather)
+	s.dispersion = RandomDispersion(weather)
+	s.rng = rand.New(rand.NewSource(0x454e4749))
+	s.sensorRng = rand.New(rand.NewSource(instrumentSeed))
+	s.boosterReadRNG = rand.New(rand.NewSource(0x42544c4d))
+	s.eventRng = rand.New(rand.NewSource(0x45564e54))
 
 	// Положение стартового комплекса в инерциальной системе на момент t = 0.
 	launch := physics.Geodetic{
@@ -442,8 +395,9 @@ func (s *Simulation) initState() {
 	// Hardware belongs to the first stage alone. The attached ship contributes
 	// to the stack mass through syncAttachedShip, not to booster structure mass.
 	s.propulsion = NewPropulsionSystem(StageProps{
-		StructureMass:      cfg.FirstStage.DryMass + s.dispersion.DryMassDelta,
-		PropellantMass:     cfg.FirstStage.FuelMass * s.dispersion.FuelMassFactor,
+		Manual:             cfg.Manual,
+		StructureMass:      cfg.FirstStage.DryMass,
+		PropellantMass:     cfg.FirstStage.FuelMass,
 		MixtureRatio:       cfg.FirstStage.MixtureRatio,
 		EngineCount:        int(cfg.FirstStage.EngineCount),
 		StagePrefix:        "S1",
@@ -454,17 +408,11 @@ func (s *Simulation) initState() {
 		OxTankPressure:     cfg.FirstStage.OxTankPressure,
 		FuelPressurantMass: cfg.FirstStage.FuelPressurantMass,
 		OxPressurantMass:   cfg.FirstStage.OxPressurantMass,
-	}, s.rng, s.sensorRng, ambient)
+	}, s.rng, rand.New(rand.NewSource(0x454e5345)), ambient)
 
 	s.dryMass = s.propulsion.DryMass()
 	s.rcsPropellant = cfg.RCSPropellantMass
 	s.state.FuelMass = s.propulsion.PropellantMass()
-	s.fuelSensor = propulsion.NewSensorAt(propulsion.DefaultPropellantSensor(s.state.FuelMass), s.state.FuelMass)
-	s.sensedFuelMass = s.state.FuelMass
-	s.positionSensor = sensing.NewVectorSensorAt(sensing.DefaultPositionSensor(), s.state.Position)
-	s.velocitySensor = sensing.NewVectorSensorAt(sensing.DefaultVelocitySensor(), s.state.Velocity)
-	s.lastValidSensedPosition = s.state.Position
-	s.lastValidSensedVelocity = s.state.Velocity
 	s.area = cfg.CrossSectionArea()
 	s.prevAxialAccel = 0
 	s.prevLateralAccel = 0
@@ -478,9 +426,13 @@ func (s *Simulation) initState() {
 	s.stage = 1
 	gncConfig := orbit.DefaultGNCConfig(cfg.TargetOrbitAltitude, cfg.TargetInclination)
 	gncConfig.MinThrottle = cfg.FirstStage.MinThrottle
+	gncConfig.AscentThrottle = cfg.AscentThrottle
 	gncConfig.LaunchPadRoll = cfg.InitialRoll()
 	if cfg.PitchProgramStretch > 0 {
 		gncConfig.PitchProgramStretch = cfg.PitchProgramStretch
+	}
+	if cfg.MaxAxialAcceleration > 0 {
+		gncConfig.MaxAxialAcceleration = cfg.MaxAxialAcceleration
 	}
 	s.gnc = orbit.NewGNCSystem(gncConfig)
 	s.maxQ = MaxQState{}
@@ -511,11 +463,7 @@ func (s *Simulation) initState() {
 		Yaw:   azimuth,
 		Roll:  cfg.InitialRoll(),
 	}, physics.NewLocalFrame(position))
-	s.attitudeSensor = sensing.NewAttitudeSensor(sensing.DefaultAttitudeSensor())
-	s.lastValidSensedOrientation = s.attitude.Orientation
-	s.rateSensor = sensing.NewVectorSensorWithBias(sensing.DefaultRateGyroSensor(),
-		s.attitude.Omega, sensing.GyroTurnOnBiasSigma, s.sensorRng)
-	s.lastValidSensedOmega = s.attitude.Omega
+	s.configureNavigationSensors()
 	s.initVehicles()
 	s.telemetry = s.buildTelemetryLocked()
 }
@@ -717,6 +665,13 @@ func (s *Simulation) step(dt float64) {
 		s.lastValidSensedOmega = m.Value
 	}
 
+	// 2. Обновление фазы полёта.
+	stageBefore := s.stage
+	s.updateFlightPhase(nav)
+	if s.stage != stageBefore {
+		nav = s.navState()
+	}
+	// After separation Booster.Step is the sole sensor update for this tick.
 	if s.booster != nil && s.stage == 1 {
 		s.booster.elapsed = s.elapsed
 		s.booster.updateSensors(dt)
@@ -724,12 +679,6 @@ func (s *Simulation) step(dt float64) {
 		s.booster.logNavError()
 	}
 
-	// 2. Обновление фазы полёта.
-	stageBefore := s.stage
-	s.updateFlightPhase(nav)
-	if s.stage != stageBefore {
-		nav = s.navState()
-	}
 	// The ship advances once per tick: dormant while attached, or through
 	// the active propulsion update below after separation.
 	if s.stage == 1 {
@@ -760,12 +709,6 @@ func (s *Simulation) step(dt float64) {
 		navForGuidance = s.sensedNavState(nav)
 	}
 	command := s.gnc.Update(navForGuidance, dt)
-	const postMaxQPeakFraction = 0.92
-	if s.phase == orbit.PhaseFirstStage && s.Config.FirstStagePostMaxQThrottle > 0 &&
-		s.maxQ.PeakDynamicPressure >= maxQThrottleDownStart &&
-		nav.DynamicPressure < postMaxQPeakFraction*s.maxQ.PeakDynamicPressure {
-		command.Throttle = math.Min(command.Throttle, s.Config.FirstStagePostMaxQThrottle)
-	}
 	if s.inLanding() {
 		command.Throttle = s.landingThrottle
 	}
@@ -867,7 +810,7 @@ func (s *Simulation) step(dt float64) {
 	thrustDir := s.attitude.ThrustDirection()
 	fm := ForceModel{
 		DryMass:       s.dryMass,
-		Thrust:        s.propulsion.TotalThrust,
+		Thrust:        s.attitude.ResultantThrust(s.propulsion.TotalThrust),
 		ThrustDir:     thrustDir,
 		MassFlow:      s.propulsion.TotalFuelFlow + s.propulsion.TotalOxFlow,
 		Area:          s.area,
@@ -968,8 +911,10 @@ func (s *Simulation) step(dt float64) {
 	// 8. Сброс головного обтекателя.
 	s.checkFairingJettison()
 
-	// 9. Случайные отказы и события при малом остатке топлива.
-	s.applyRandomEvents(dt)
+	// 9. Случайные отказы двигателей, если они включены перед пуском.
+	if s.Config.Manual.RandomFailures {
+		s.applyRandomEvents(dt)
+	}
 
 	// 10. Отработавшая ступень летит своей траекторией — либо пассивно
 	// (env.SpentStage), либо активно возвращается сама (booster), смотря
@@ -1192,7 +1137,7 @@ func (s *Simulation) applyRandomEvents(dt float64) {
 		return
 	}
 
-	if s.rng.Float64() >= rate*dt {
+	if s.eventRng.Float64() >= rate*dt {
 		return
 	}
 
@@ -1202,12 +1147,12 @@ func (s *Simulation) applyRandomEvents(dt float64) {
 			running = append(running, i)
 		}
 	}
-	idx := running[s.rng.Intn(len(running))]
+	idx := running[s.eventRng.Intn(len(running))]
 	s.engines[idx].Running = false
 	s.engines[idx].Thrust = 0
 	log.Printf("🚨 Отказ двигателя %d на T+%.1f с, высота %.1f км",
 		idx+1, s.elapsed, s.state.Altitude()/1000)
-	vehicle.BalanceEngines(s.engines, idx, s.rng.Float64)
+	vehicle.BalanceEngines(s.engines, idx, s.eventRng.Float64)
 }
 
 func (s *Simulation) shutdownAllEngines() {

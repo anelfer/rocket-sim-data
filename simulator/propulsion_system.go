@@ -113,6 +113,9 @@ type StageProps struct {
 	// EngineConfig — конфигурация двигателя.
 	EngineConfig propulsion.EngineConfig
 
+	// Manual — настройки экземпляров двигателей перед стартом.
+	Manual vehicle.ManualSettings
+
 	// FuelTankVolumeMargin — запас объёма бака сверх объёма заправки.
 	FuelTankVolumeMargin float64
 
@@ -146,7 +149,7 @@ func fuelHeatInflow(fuel propulsion.Propellant) float64 {
 
 // NewPropulsionSystem собирает двигательную установку ступени.
 //
-// rng — физическая случайность (разброс изделий, пульсации давления);
+// rng — физическая случайность (пульсации давления);
 // sensorRng — отдельный поток для шума измерительных каналов. Их нельзя
 // объединять: см. комментарий у Engine.sensorRng.
 func NewPropulsionSystem(p StageProps, rng, sensorRng *rand.Rand, ambientTemperature float64) *PropulsionSystem {
@@ -298,8 +301,9 @@ func NewPropulsionSystem(p StageProps, rng, sensorRng *rand.Rand, ambientTempera
 		prefix = "S1"
 	}
 
+	manual := p.Manual.Effective()
 	for _, g := range groups {
-		sys.addEngineGroup(g, prefix, rng, sensorRng, ambientTemperature)
+		sys.addEngineGroup(g, prefix, manual, rng, sensorRng, ambientTemperature)
 	}
 
 	return sys
@@ -307,22 +311,20 @@ func NewPropulsionSystem(p StageProps, rng, sensorRng *rand.Rand, ambientTempera
 
 // addEngineGroup добавляет в ступень группу однотипных двигателей.
 func (sys *PropulsionSystem) addEngineGroup(g vehicle.EngineGroup, prefix string,
-	rng, sensorRng *rand.Rand, ambientTemperature float64) {
+	manual vehicle.ManualSettings, rng, sensorRng *rand.Rand, ambientTemperature float64) {
 
+	// Поправки применяются к копии паспорта каждой группы. Проектные
+	// характеристики баков и магистралей от состояния двигателей не зависят.
+	cfg := g.Config
+	cfg.Chamber.BaselineCStarEfficiency *= manual.Combustion
+	cfg.Turbopump.FuelPump.Efficiency *= manual.FuelPump
+	cfg.Turbopump.OxPump.Efficiency *= manual.OxPump
+	cfg.Turbopump.RotorImbalance *= manual.RotorImbalance
+	cfg.Turbopump.GasGeneratorFlow *= manual.GasGenerator
 	for i := 0; i < g.Count; i++ {
-		// Каждый двигатель — отдельное изделие. Приёмочные испытания
-		// разбраковывают их в допуске, но не делают одинаковыми: полнота
-		// сгорания, КПД насосов и остаточный дисбаланс ротора у каждого свои.
-		// Без этого разброса все агрегаты блока вели бы себя побитово
-		// одинаково, и отказ одного было бы не отличить от отказа всех.
-		cfg := g.Config
-		cfg.Chamber.BaselineCStarEfficiency *= 1 + rng.NormFloat64()*0.004
-		cfg.Turbopump.FuelPump.Efficiency *= 1 + rng.NormFloat64()*0.01
-		cfg.Turbopump.OxPump.Efficiency *= 1 + rng.NormFloat64()*0.01
-		cfg.Turbopump.RotorImbalance *= 1 + rng.NormFloat64()*0.15
-		cfg.Turbopump.GasGeneratorFlow *= 1 + rng.NormFloat64()*0.006
-
 		e := propulsion.NewEngine(cfg, rng, sensorRng, ambientTemperature)
+		e.Chamber.NoiseScale = manual.ChamberNoise
+		e.Sensors.ScaleErrors(manual.EngineSensors)
 		e.ID = fmt.Sprintf("%s-%s%d", prefix, g.Suffix, i+1)
 
 		// Подробный спектральный анализ ведётся по одному двигателю ступени:

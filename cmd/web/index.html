@@ -24,13 +24,14 @@
       Задание
       <select id="mission"></select>
     </label>
+    <button id="btn-launch-settings" class="btn" aria-haspopup="dialog" aria-controls="launch-settings">Условия пуска</button>
     <span class="sep"></span>
     <button id="btn-start"     class="btn btn-go"    data-key="1" title="Начать новый прогон с чистого листа">Start</button>
     <button id="btn-pause"     class="btn"           data-key="2" title="Остановить модельное время; телеметрия продолжает публиковаться, прогон не завершается">Pause</button>
     <button id="btn-resume"    class="btn"           data-key="3" title="Снять паузу, вернуть ход модельного времени">Resume</button>
     <button id="btn-step"      class="btn"           data-key="4" title="Только на паузе: продвинуть модель на несколько шагов интегрирования и снова встать — удобно разбирать быстрый процесс покадрово, не снимая паузу насовсем">Step</button>
     <button id="btn-stop"      class="btn" title="Завершить прогон насовсем. Модельное время замирает, двигатели и наведение больше не работают — чтобы лететь дальше, нужен новый Start">Stop</button>
-    <button id="btn-reset"     class="btn" title="Вернуть ЭТОТ прогон к T+0 (носитель на старте, полные баки) и поставить на паузу — без остановки и нового Start. Все воздействия и режимы Unsafe/Direct снимаются">Reset</button>
+    <button id="btn-reset"     class="btn" title="Вернуть прогон к T+0 с той же погодой и исходной заправкой, снять воздействия и поставить на паузу. Для новых условий нажмите Start">Reset</button>
     <span class="sep"></span>
     <label class="speed">
       Скорость
@@ -46,6 +47,7 @@
     <div class="stat"><span class="stat-label">Состояние</span><span class="stat-value" id="stat-state">—</span></div>
     <div class="stat"><span class="stat-label">Фаза</span><span class="stat-value" id="stat-phase">—</span></div>
     <div class="stat"><span class="stat-label">Прогон</span><span class="stat-value" id="stat-run">—</span></div>
+    <div class="stat" title="Повторите погоду этого прогона, указав тот же сид в условиях пуска"><span class="stat-label">Сид погоды</span><span class="stat-value" id="stat-weather">—</span></div>
     <div class="stat"><span class="stat-label">Сценарий</span><span class="stat-value" id="stat-scenario">—</span></div>
     <div class="stat"><span class="stat-label">Связь</span><span class="stat-value" id="stat-link">нет</span></div>
     <div class="stat"><span class="stat-label">Задержка</span><span class="stat-value" id="stat-latency">—</span></div>
@@ -104,7 +106,7 @@
   <section id="panel-state" class="pane">
 
     <!-- Вкладка «Бустер» показывает эту карточку поверх панелей ниже:
-         фаза возврата, приводнение, решётчатые рули — то, чего у корабля
+         фаза возврата, захват башней, решётчатые рули — то, чего у корабля
          нет вовсе. Панели ниже (#ship-cards) при этом не прячутся: на
          вкладке «Бустер» они показывают его же двигательную установку —
          app.js:activeEngines()/activeValues()/... переключают источник
@@ -112,7 +114,7 @@
     <div class="card card-accent hidden" id="booster-card">
       <div class="card-head">
         <h2>Бустер (возврат и посадка)</h2>
-        <span class="hint">Первая ступень после отделения: разворотный импульс, посадочный импульс, приводнение</span>
+        <span class="hint">Возврат первой ступени, торможение и захват башней</span>
       </div>
       <div id="booster-body"></div>
     </div>
@@ -327,6 +329,50 @@
     </div>
   </section>
 </main>
+
+<!-- ===================== Условия следующего пуска ===================== -->
+<dialog id="launch-settings" aria-labelledby="launch-title" aria-describedby="launch-scope">
+  <form id="launch-form">
+    <header>
+      <h2 id="launch-title">Условия пуска · <span id="launch-profile"></span></h2>
+      <p id="launch-scope">Изменения вступят в силу при следующем Start. Смена носителя сбросит настройки.</p>
+    </header>
+    <div class="scroll">
+      <fieldset>
+        <legend>Погода</legend>
+        <label class="launch-weather">
+          Сид погоды
+          <input type="number" name="weatherSeed" step="1" min="-9007199254740991" max="9007199254740991"
+                 placeholder="Автоматически" aria-describedby="launch-weather-help" autofocus>
+        </label>
+        <p id="launch-weather-help">Сид задаёт только ветер и плотность воздуха. Пустое поле даёт новую погоду при каждом старте.</p>
+      </fieldset>
+      <fieldset>
+        <legend>Ступени</legend>
+        <div class="launch-grid" id="launch-stages"></div>
+      </fieldset>
+      <fieldset>
+        <legend>Двигатели обеих ступеней</legend>
+        <p>100 % соответствует паспортному значению каждого двигателя.</p>
+        <div class="launch-grid" id="launch-engines"></div>
+        <label class="toggle"><input type="checkbox" name="randomFailures"> Случайные отказы двигателей</label>
+      </fieldset>
+      <fieldset>
+        <legend>Погрешности измерений</legend>
+        <p>100 % даёт штатный шум и дрейф. При 0 % случайные ошибки отключены, задержка измерений сохраняется.</p>
+        <div class="launch-grid" id="launch-sensors"></div>
+      </fieldset>
+    </div>
+    <footer>
+      <div id="launch-error" role="alert"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="launch-defaults">По умолчанию</button>
+        <button type="button" class="btn" id="launch-cancel">Отмена</button>
+        <button type="submit" class="btn btn-go">Сохранить</button>
+      </div>
+    </footer>
+  </form>
+</dialog>
 
 <!-- ===================== Подтверждение опасной команды ===================== -->
 <div id="confirm" class="modal hidden">

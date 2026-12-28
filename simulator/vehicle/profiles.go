@@ -50,9 +50,9 @@ type Profile struct {
 	SecondStageEngines int     `json:"secondStageEngines"`
 	Propellants        string  `json:"propellants"`
 	Cycle              string  `json:"cycle"`
-	LiftoffMass        float64 `json:"liftoffMass"` // т
-	LiftoffThrust      float64 `json:"liftoffThrust"`
-	Payload            float64 `json:"payload"` // т
+	LiftoffMass        float64 `json:"liftoffMass"`   // т
+	LiftoffThrust      float64 `json:"liftoffThrust"` // МН
+	Payload            float64 `json:"payload"`       // т
 
 	// Notes — оговорки о том, что в профиле упрощено.
 	Notes []string `json:"notes,omitempty"`
@@ -64,20 +64,26 @@ type Profile struct {
 // Config возвращает конфигурацию носителя этого профиля.
 func (p Profile) Config() Config { return p.build() }
 
+// Каталог показывает номинальные параметры до ручной настройки пуска.
+func nominalProfile(p Profile) Profile {
+	cfg := p.Config()
+	p.FirstStageEngines = int(cfg.FirstStage.EngineCount)
+	p.SecondStageEngines = int(cfg.SecondStage.EngineCount)
+	p.LiftoffMass = cfg.LiftoffMass() / 1000
+	p.LiftoffThrust = cfg.FirstStage.SeaLevelThust * cfg.FirstStage.EngineCount / 1e6
+	p.Payload = cfg.PayloadMass / 1000
+	return p
+}
+
 // profiles — реестр доступных носителей.
 var profiles = map[string]Profile{
-	"falcon9": {
+	"falcon9": nominalProfile(Profile{
 		ID:    "falcon9",
 		Title: "Falcon 9 Block 5",
 		Summary: "Двухступенчатый носитель среднего класса на керосине " +
 			"и жидком кислороде. Двигатели открытой схемы с газогенератором.",
-		FirstStageEngines:  9,
-		SecondStageEngines: 1,
-		Propellants:        "РГ-1 / жидкий кислород",
-		Cycle:              "открытая, с газогенератором",
-		LiftoffMass:        562,
-		LiftoffThrust:      7.6,
-		Payload:            12,
+		Propellants: "РГ-1 / жидкий кислород",
+		Cycle:       "открытая, с газогенератором",
 		Notes: []string{
 			"Программа тангажа первой ступени задана таблицей и подобрана " +
 				"под орбиту 400 км: на других высотах выведение будет хуже.",
@@ -85,45 +91,22 @@ var profiles = map[string]Profile{
 				"разделения она летит баллистически и разрушается.",
 		},
 		build: Falcon9Config,
-	},
+	}),
 
-	"starship": {
+	"starship": nominalProfile(Profile{
 		ID:    "starship",
 		Title: "Starship / Super Heavy (V3)",
 		Summary: "Сверхтяжёлый носитель на метане и жидком кислороде. " +
-			"Тридцать три двигателя на первой ступени, шесть на второй, " +
-			"замкнутая схема с полной газификацией компонентов. Параметры " +
-			"третьего блока: высота 124 м, давление в камере 350 бар.",
-		FirstStageEngines:  33,
-		SecondStageEngines: 6,
-		Propellants:        "жидкий метан / жидкий кислород",
-		Cycle:              "замкнутая, полнопоточная",
-		LiftoffMass:        5675,
-		LiftoffThrust:      79.7,
-		Payload:            100,
+			"После разделения Super Heavy возвращается к башне, а Starship продолжает полёт по выбранному заданию.",
+		Propellants: "жидкий метан / жидкий кислород",
+		Cycle:       "замкнутая, полнопоточная",
 		Notes: []string{
-			"Схема двигателя упрощена: турбина по-прежнему приводится отбором " +
-				"рабочего тела, но в замкнутом контуре он возвращается в камеру, " +
-				"а не выбрасывается за борт. Двух отдельных дожигательных " +
-				"газогенераторов, как у настоящего двигателя, модель не знает.",
-			"На второй ступени три двигателя с атмосферными соплами и три " +
-				"с вакуумными: именно на атмосферных выполняется посадка.",
-			"Первая ступень активно возвращается к площадке на резерве " +
-				"топлива (разворотный импульс, спуск под решётчатыми рулями, " +
-				"посадочный импульс) и пытается войти в движущийся створ " +
-				"рук башни. Столкновение с башней, руками и землёй учитывается. " +
-				"Заправка на орбите и возврат второй ступени не моделируются.",
-			"Программа тангажа подобрана под Falcon 9 и для этой ракеты " +
-				"неоптимальна — выведение будет с повышенными потерями.",
-			"Открытые данные по третьему блоку расходятся: стартовую массу " +
-				"называют от 5250 до 5375 т без резерва на возврат ступени, " +
-				"суммарную тягу — от 80.8 до 90.6 МН. Взят внутренне " +
-				"согласованный набор, тяга считается моделью из давления " +
-				"и геометрии сопла; заправка увеличена на резерв возврата " +
-				"первой ступени (см. FuelReserve, config.go).",
+			"Для захвата бустера обе цапфы должны опереться на разные балки. При опасном сближении бортовой компьютер отменяет заход.",
+			"У корабля три двигателя с атмосферными соплами и три с вакуумными. На посадке работают атмосферные.",
+			"Модель двигателя использует один турбонасосный агрегат. Заправка на орбите не моделируется.",
 		},
 		build: StarshipConfig,
-	},
+	}),
 }
 
 // Profiles возвращает список профилей в устойчивом порядке.

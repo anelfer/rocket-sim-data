@@ -24,16 +24,16 @@
       Задание
       <select id="tj-mission"></select>
     </label>
-    <label class="speed" title="Текущий прогон — тот, что идёт на пульте прямо сейчас, со всеми вашими вмешательствами. По зерну — отдельный воспроизводимый прогон без вмешательств.">
+    <label class="speed" title="Текущий прогон — тот, что идёт на пульте прямо сейчас, со всеми вашими вмешательствами. Повтор использует настройки пульта для выбранного носителя, штатные параметры для остальных.">
       Источник
       <select id="tj-source">
         <option value="live">Текущий прогон</option>
-        <option value="seed">По зерну (seed)</option>
+        <option value="seed">По сиду погоды</option>
       </select>
     </label>
-    <label class="speed" id="tj-seed-box" title="Зерно генератора случайных чисел. Одно и то же зерно всегда даёт один и тот же прогон.">
-      Прогон (seed)
-      <input id="tj-seed" type="number" value="1" min="0" step="1">
+    <label class="speed" id="tj-seed-box" title="Сид задаёт только ветер и плотность атмосферы. Для повтора сохраните те же настройки носителя.">
+      Сид погоды
+      <input id="tj-seed" type="number" value="1" step="1">
     </label>
     <label class="speed" title="Обновлять траекторию текущего прогона по ходу полёта">
       <input id="tj-follow" type="checkbox" checked> следить
@@ -52,7 +52,7 @@
     <div class="stat"><span class="stat-label">Длительность</span><span class="stat-value" id="tj-dur">—</span></div>
     <div class="stat"><span class="stat-label">Точек</span><span class="stat-value" id="tj-points">—</span></div>
     <div class="stat"><span class="stat-label">Промах бустера</span><span class="stat-value" id="tj-miss">—</span></div>
-    <div class="stat"><span class="stat-label">Зерно</span><span class="stat-value" id="tj-seedval">—</span></div>
+    <div class="stat"><span class="stat-label">Сид погоды</span><span class="stat-value" id="tj-seedval">—</span></div>
   </div>
 </header>
 

@@ -125,7 +125,10 @@ type gfoldGuidance struct {
 	solvedAt float64
 	// attemptedAt is separate from solvedAt: a failed replan must not move the
 	// time origin of the last valid trajectory.
-	attemptedAt float64
+	attemptedAt   float64
+	attemptedMask uint64
+	attemptedSize int
+	planMask      uint64
 
 	// group — число камер, при котором решалась задача. Смена группы
 	// меняет обе границы тяги скачком, и прежняя траектория может стать
@@ -138,11 +141,6 @@ type gfoldGuidance struct {
 	probedAt float64
 
 	// consecutiveFailures — сколько решений подряд не удалось получить.
-	// Задаёт выдержку между попытками (см. gfoldRetryInterval): бортовой
-	// оптимизатор, которому задача не даётся, не должен молотить её заново
-	// каждые две секунды — состояние за это время меняется мало, ответ
-	// будет тот же, а такт наведения уходит целиком. То же и в жизни:
-	// повторять расчёт чаще, чем меняются исходные данные, бессмысленно.
 	consecutiveFailures int
 
 	// command — требуемый вектор тяги (Н, оси ECI), посчитанный РОВНО ОДИН
@@ -176,6 +174,7 @@ type gfoldGuidance struct {
 	// монотонно сужающееся вдоль луча глиссады к точке захвата, чтобы G-FOLD
 	// никогда не разворачивал ступень наружу от башни после раннего выхода в створ.
 	gateAlongOffset float64
+	wideDivert      bool
 
 	// Диагностика, уходящая в телеметрию.
 	status            gfold.Status
@@ -220,10 +219,32 @@ type landingFrame struct {
 }
 
 func (b *Booster) gfoldAcceptanceTolerance() float64 {
-	if b.gfoldUsesCaptureGate() {
-		return 14.0
+	if !b.gfoldUsesCaptureGate() {
+		return gfoldTouchdownTolerance
 	}
-	return gfoldTouchdownTolerance
+	// Reserve enough of the glide to stop the nominal inward motion and
+	// reach the carriage. Use the tighter corridor in both axes since the
+	// solver reports only the norm of the miss. For a double integrator
+	// ending at rest the reachable interval is centred on v*t/2 and has
+	// half-width a*t²/4 - v²/(4*a). The gate is not the contact point.
+	t := 2*captureBrakingHeight/(fastGateDescent+captureContactSpeed) - captureResponseLead
+	a := physics.G0 * math.Tan(b.tower.MaxTilt*physics.DegToRad)
+	offset := b.currentGateAlongOffset()
+	v := gateInwardSpeed(offset)
+	if a <= 0 || a*t < v {
+		return gfoldTouchdownTolerance
+	}
+	room := a*t*t/4 - v*v/(4*a) - math.Abs(offset-v*t/2)
+	window := math.Min(b.tower.CorridorAcross, b.tower.CorridorAlong)
+	clearance := b.tower.ArmOpenGap/2 - b.tower.BodyRadius - b.tower.LugProjection
+	return math.Max(gfoldTouchdownTolerance, math.Min(clearance, room+window))
+}
+
+// Fastest commanded gate crossing gives the least time to remove a miss.
+const fastGateDescent = 14.8
+
+func gateInwardSpeed(offset float64) float64 {
+	return captureHandoverAlongSpeed * physics.Clamp((offset-1.2)/(captureHandoverAlongOffset-1.2), 0, 1)
 }
 
 // gfoldUsesCaptureGate сообщает, что выпуклый планировщик ведёт ступень к
@@ -251,6 +272,11 @@ func (b *Booster) currentGateAlongOffset() float64 {
 
 func (b *Booster) newLandingFrame() landingFrame {
 	origin := physics.GeodeticToECEF(b.gfoldAimPoint())
+	if b.captureApproachActive() {
+		// Follow the measured carriage. No extrapolation beyond its travel.
+		x, y := b.tower.trackedTarget(b.towerReply.armAcross)
+		origin = origin.Add(b.tower.along.Scale(x - b.tower.ArmReach)).Add(b.tower.across.Scale(y))
+	}
 	if b.gfoldUsesCaptureGate() {
 		// Смещаем ворота наружу вдоль открытого створа рук (+tower.along),
 		// чтобы ступень подходила к башне по диагонали со стороны залива.
@@ -268,26 +294,23 @@ func (b *Booster) newLandingFrame() landingFrame {
 
 func (b *Booster) gfoldTargetVelocity(nav orbit.NavState, f landingFrame) physics.Vec3 {
 	if b.gfoldUsesCaptureGate() {
-		alongSpeed := captureHandoverAlongSpeed * (b.currentGateAlongOffset() / captureHandoverAlongOffset)
-		inward := b.tower.along.Scale(-alongSpeed)
+		velocity := b.gateHorizontalVelocity(f)
 		vGateZ := captureHandoverDescentSpeed
 		if b.catchAltitude(nav.Altitude) < 220.0 {
-			vGateZ = 14.8
+			vGateZ = fastGateDescent
 		}
-		if curDescent := -nav.RadialVelocity; curDescent > 0 && curDescent < vGateZ*1.18 {
-			// При малом остатке топлива минимальная тяга 3 камер приближается к весу
-			// (Tmin(3) ≈ m·g), поэтому ступень физически не может разгоняться вниз
-			// быстрее текущей скорости снижения; целевая скорость в воротах обязана
-			// оставаться достижимой торможением сверху вниз.
-			vGateZ = physics.Clamp(curDescent*0.86, 4.8, vGateZ)
+		if curDescent := -nav.RadialVelocity; curDescent > 0 && curDescent < vGateZ {
+			vGateZ = physics.Clamp(curDescent*0.95, 12.0, vGateZ)
 		}
-		return physics.Vec3{
-			X: inward.Dot(f.east),
-			Y: inward.Dot(f.north),
-			Z: -vGateZ,
-		}
+		velocity.Z = -vGateZ
+		return velocity
 	}
 	return physics.Vec3{Z: -gfoldCatchDescentSpeed}
+}
+
+func (b *Booster) gateHorizontalVelocity(f landingFrame) physics.Vec3 {
+	inward := b.tower.along.Scale(-gateInwardSpeed(b.currentGateAlongOffset()))
+	return physics.Vec3{X: inward.Dot(f.east), Y: inward.Dot(f.north)}
 }
 
 // project переводит ECI-положение в координаты посадочной системы.
@@ -419,7 +442,7 @@ func (b *Booster) gfoldVehicle(nav orbit.NavState, engines, nodes int,
 	rho1 := make([]float64, nodes+1)
 	rho2 := make([]float64, nodes+1)
 	thetaMax := b.gfoldTilt(nav, indices)
-	q0 := 0.5 * physics.Atmosphere(nav.Altitude).Density * nav.AirRelativeVelocity.Dot(nav.AirRelativeVelocity)
+	q0 := 0.5 * physics.Atmosphere(nav.Altitude).Density * b.returnDensityFactor() * nav.AirRelativeVelocity.Dot(nav.AirRelativeVelocity)
 	sinTheta0 := math.Sin(thetaMax)
 	thetaNodes := make([]float64, nodes+1)
 	minThrottle := b.minimumPhysicalThrustFraction()
@@ -435,7 +458,7 @@ func (b *Booster) gfoldVehicle(nav orbit.NavState, engines, nodes int,
 		rho1[k] = rho2[k] * minThrottle
 		nodeAeroTilt := thetaMax
 		if k > 0 && refVel != nil && k < len(refVel) && thetaMax < gfoldMaxTilt && q0 > 1.0 && engines > 0 {
-			qk := 0.5 * atm.Density * refVel[k].Dot(refVel[k])
+			qk := 0.5 * atm.Density * b.returnDensityFactor() * refVel[k].Dot(refVel[k])
 			groupRatio := float64(group) / float64(engines)
 			if qk <= 1.0 {
 				nodeAeroTilt = gfoldMaxTilt
@@ -445,7 +468,16 @@ func (b *Booster) gfoldVehicle(nav orbit.NavState, engines, nodes int,
 				nodeAeroTilt = math.Max(thetaMax, math.Asin(physics.Clamp(scaledSin, 0, 1)))
 			}
 		}
-		thetaNodes[k] = math.Min(nodeAeroTilt, landingUprightTiltLimit(b.landingStoppingHeight(alt)))
+		nodeLim := landingUprightTiltLimit(b.landingStoppingHeight(alt))
+		if b.gfoldUsesCaptureGate() {
+			hGate := math.Max(b.landingStoppingHeight(alt)-captureBrakingHeight, 0)
+			gateCone := (16.5 + 9.5*physics.Clamp(hGate/180.0, 0, 1)) * physics.DegToRad
+			if hGate < 45.0 {
+				gateCone = (5.0 + 13.875*(hGate/45.0)) * physics.DegToRad
+			}
+			nodeLim = math.Min(nodeLim, gateCone)
+		}
+		thetaNodes[k] = math.Min(nodeAeroTilt, nodeLim)
 	}
 
 	// Удельный импульс — паспортная характеристика двигателя, не измерение
@@ -471,16 +503,43 @@ func (b *Booster) gfoldVehicle(nav orbit.NavState, engines, nodes int,
 		apexDepth += 0.5 * captureBrakingHeight
 	}
 
+	maxCone := thetaMax
+	if nav.Altitude > 700.0 {
+		maxCone = gfoldMaxTilt
+	}
+
+	glideSlope := gfoldGlideSlope
+	if b.landingPoweredPhase() && b.gfold.wideDivert {
+		stNow := b.gfoldState(nav, b.newLandingFrame())
+		r0 := math.Hypot(stNow.Position.X, stNow.Position.Y)
+		z0 := math.Max(stNow.Position.Z, 0) + apexDepth
+		if stNow.Position.Z > 60.0 && z0 > 1.0 && r0 > 1.0 {
+			vr0 := -(stNow.Position.X*stNow.Velocity.X + stNow.Position.Y*stNow.Velocity.Y) / r0
+			vz0 := math.Max(-stNow.Velocity.Z, 0)
+			tStop := math.Max(vz0-15.0, 0) / 11.5
+			minElev := math.Atan2(0.85*z0, r0)
+			for _, frac := range []float64{0.5, 1.0} {
+				dtDip := frac * tStop
+				zDip := math.Max(z0-vz0*dtDip+0.5*11.5*dtDip*dtDip, apexDepth+25.0)
+				rDip := math.Max(r0-vr0*dtDip-0.5*4.5*dtDip*dtDip, 0)
+				if rDip > 1.0 {
+					minElev = math.Min(minElev, math.Atan2(0.85*zDip, rDip))
+				}
+			}
+			glideSlope = math.Max(12.0*physics.DegToRad, math.Min(glideSlope, minElev))
+		}
+	}
+
 	return gfold.Vehicle{
 		WetMass:        wet,
 		DryMass:        b.dryMass(),
 		Alpha:          1 / (isp * physics.G0),
 		Rho1:           rho1,
 		Rho2:           rho2,
-		ThetaMax:       thetaMax,
+		ThetaMax:       maxCone,
 		ThetaMaxNodes:  thetaNodes,
 		PointAxis:      physics.Vec3{Z: 1},
-		GlideSlope:     gfoldGlideSlope,
+		GlideSlope:     glideSlope,
 		GlideSkipNodes: 2,
 		GlideApexDepth: apexDepth,
 	}
@@ -499,14 +558,9 @@ func (b *Booster) gfoldVehicle(nav orbit.NavState, engines, nodes int,
 // повторным решением (итерация Пикара): поправки составляют единицы
 // процентов от командного ускорения, и одного уточнения достаточно.
 //
-// Ветер сюда не входит намеренно: бортовая система не измеряет ветер и не
-// может его знать (см. заголовок booster_sensing.go). Сопротивление
-// считается по скорости относительно поверхности — то есть наведение
-// систематически ошибается на ветровую составляющую, ровно как ошибался бы
-// настоящий борт, и эта ошибка гасится обратной связью, а не отсутствует
-// по построению.
-func (b *Booster) gfoldBias(f landingFrame, gravity physics.Vec3,
-	pos, vel []physics.Vec3, mass []float64) []physics.Vec3 {
+// Для сопротивления используется тот же прогноз ветра и плотности, что
+// и на пассивном участке. В симуляторе прогноз совпадает с заданной погодой.
+func (b *Booster) gfoldBias(f landingFrame, pos, vel, air []physics.Vec3, mass []float64) []physics.Vec3 {
 
 	omega := f.rotationVector()
 	side := b.aeroSideArea()
@@ -522,17 +576,17 @@ func (b *Booster) gfoldBias(f landingFrame, gravity physics.Vec3,
 		r := pos[k]
 
 		// Высота узла над поверхностью с поправкой на кривизну: при
-		// удалении в десятки километров плоская модель завышала бы её на
+		// удалении в десятки километров плоская модель занижала бы её на
 		// сотни метров, а плотность воздуха меняется с высотой заметно.
-		alt := r.Z + padAlt - (r.X*r.X+r.Y*r.Y)/(2*physics.EarthRadius)
+		alt := nodeAltitude(r, padAlt)
 		atm := physics.Atmosphere(alt)
 
 		// Сопротивление.
 		var drag physics.Vec3
 		if m := mass[k]; m > 0 {
-			v := vel[k]
+			v := air[k]
 			if speed := v.Norm(); speed > 1 && atm.Density > 0 && atm.SoundSpeed > 0 {
-				q := 0.5 * atm.Density * speed * speed
+				q := 0.5 * atm.Density * b.returnDensityFactor() * speed * speed
 
 				// Сопротивление — по ТОЙ ЖЕ формуле, что и у физики, и у
 				// остальных прогнозов возврата (physics.BodyDragArea), и по
@@ -577,7 +631,6 @@ func (b *Booster) gfoldBias(f landingFrame, gravity physics.Vec3,
 
 		out[k] = drag.Add(coriolis).Add(local)
 	}
-	_ = gravity
 	return out
 }
 
@@ -680,6 +733,9 @@ func (b *Booster) gfoldSolve(nav orbit.NavState, engines int, indices []int,
 
 	frame := b.newLandingFrame()
 	st := b.gfoldState(nav, frame)
+	if b.landingPoweredPhase() && math.Hypot(st.Position.X, st.Position.Y) > 750.0 {
+		b.gfold.wideDivert = true
+	}
 	gravity := frame.gfoldGravity()
 
 	step := gfoldStep(timeToGo)
@@ -695,12 +751,21 @@ func (b *Booster) gfoldSolve(nav orbit.NavState, engines int, indices []int,
 	if b.landingPoweredPhase() {
 		targetVel := b.gfoldTargetVelocity(nav, frame)
 		zGate := math.Max(st.Position.Z, 0)
-		const aSmoothLat = 3.2
+		const aSmoothLat = 3.6
 		tMinLat := math.Max(
 			pontryaginMinTime1D(st.Position.X, st.Velocity.X-targetVel.X, aSmoothLat),
 			pontryaginMinTime1D(st.Position.Y, st.Velocity.Y-targetVel.Y, aSmoothLat),
 		)
-		minSlewToF := math.Min(15.5, math.Max(tMinLat, zGate/116.0))
+		vDescent := math.Max(-st.Velocity.Z, math.Max(-targetVel.Z, 10.5))
+		vAvgVert := 0.5 * (vDescent + math.Max(-targetVel.Z, 10.5))
+		kinScale := 1.48
+		kinPad := 1.4
+		if zGate < 200.0 {
+			kinScale = 1.22
+			kinPad = 0.6
+		}
+		maxKinematicToF := math.Min(15.5, kinScale*(zGate/math.Max(vAvgVert, 11.0))+kinPad)
+		minSlewToF := math.Min(maxKinematicToF, math.Max(tMinLat, zGate/116.0))
 		slewMinNodes = max(4, min(wideOpts.MaxNodes-2, int(math.Ceil(minSlewToF/step))))
 	}
 	briskPoweredSearch := false
@@ -760,13 +825,14 @@ func (b *Booster) gfoldSolve(nav orbit.NavState, engines int, indices []int,
 	// The independent landing predictor fixes the future group schedule
 	// before optimisation; its forecast never reads the convex solution.
 
+	air := b.gfoldAirVelocity(frame, refPos, refVel, step)
 	setup := gfold.Setup{
 		Vehicle: b.gfoldVehicle(nav, engines, refNodes,
-			altitudesOf(refPos, b.gfoldAimPoint().Altitude), refVel, indices,
+			altitudesOf(refPos, b.gfoldAimPoint().Altitude), air, indices,
 			predictedGroups.Schedule, predictedGroups.ScheduleAt, step),
 		State:          st,
 		Gravity:        gravity,
-		Bias:           b.gfoldBias(frame, gravity, refPos, refVel, refMass),
+		Bias:           b.gfoldBias(frame, refPos, refVel, air, refMass),
 		TargetVelocity: b.gfoldTargetVelocity(nav, frame),
 		Step:           step,
 	}
@@ -779,6 +845,7 @@ func (b *Booster) gfoldSolve(nav orbit.NavState, engines int, indices []int,
 	// Промежуточная постановка «минимум промаха» в замкнутом контуре не
 	// используется намеренно: разбор — у gfold.Objective.
 	acceptTol := b.gfoldAcceptanceTolerance()
+	opts.AcceptanceTolerance, wideOpts.AcceptanceTolerance = acceptTol, acceptTol
 	canWiden := !wide || briskPoweredSearch
 	wideOpts.MaxNodes = min(wideOpts.MaxNodes, refNodes)
 	slewWideOpts := wideOpts
@@ -835,15 +902,38 @@ func (b *Booster) gfoldSolve(nav orbit.NavState, engines int, indices []int,
 	// без повторного перебора по времени полёта.
 	refined := setup
 	refined.Nodes = traj.Nodes
-	refined.Objective = setup.Objective
-	refined.Bias = b.gfoldBias(frame, gravity, traj.Position, traj.Velocity, traj.Mass)
+	air = b.gfoldAirVelocity(frame, traj.Position, traj.Velocity, step)
+	refined.Bias = b.gfoldBias(frame, traj.Position, traj.Velocity, air, traj.Mass)
 	refined.Vehicle = b.gfoldVehicle(nav, engines, traj.Nodes,
-		altitudesOf(traj.Position, b.gfoldAimPoint().Altitude), traj.Velocity, indices,
+		altitudesOf(traj.Position, b.gfoldAimPoint().Altitude), air, indices,
 		predictedGroups.Schedule, predictedGroups.ScheduleAt, step)
-	if second := gfold.Solve(refined); second.Status == gfold.StatusOptimal {
-		return &second
+	if response, ok := b.landingResponse(frame); ok {
+		alpha := math.Min(b.referenceAngularAccel(), traj.Accel[0].Norm()*math.Sin(response.maxGimbal)/response.lever)
+		refined.SlewRate = math.Min(response.gimbalRate, alpha/response.bandwidth)
+		refined.SlewReference = traj.Accel
 	}
-	return &traj
+	// Only the refined trajectory includes the turn-rate constraint.
+	// Keep tracking the previous checked plan if this solve fails.
+	second := gfold.Solve(refined)
+	return &second
+}
+
+// The surface curves away from the tangent plane.
+func nodeAltitude(r physics.Vec3, padAltitude float64) float64 {
+	return r.Z + padAltitude + (r.X*r.X+r.Y*r.Y)/(2*physics.EarthRadius)
+}
+
+// Keep ground-relative velocities for kinematics and Coriolis only.
+func (b *Booster) gfoldAirVelocity(f landingFrame, pos, vel []physics.Vec3, step float64) []physics.Vec3 {
+	air := make([]physics.Vec3, len(pos))
+	padAlt := b.gfoldAimPoint().Altitude
+	for k, r := range pos {
+		at := b.elapsed + float64(k)*step
+		position := physics.ECEFToECI(f.origin, at).Add(f.toECI(r, at))
+		wind := b.returnWind(position, nodeAltitude(r, padAlt), at)
+		air[k] = vel[k].Sub(f.projectVelocity(wind, at))
+	}
+	return air
 }
 
 // altitudesOf возвращает высоты узлов опорной траектории над поверхностью
@@ -852,7 +942,7 @@ func (b *Booster) gfoldSolve(nav orbit.NavState, engines int, indices []int,
 func altitudesOf(pos []physics.Vec3, padAltitude float64) []float64 {
 	out := make([]float64, len(pos))
 	for k, r := range pos {
-		out[k] = r.Z + padAltitude - (r.X*r.X+r.Y*r.Y)/(2*physics.EarthRadius)
+		out[k] = nodeAltitude(r, padAltitude)
 	}
 	return out
 }
@@ -889,9 +979,18 @@ func (b *Booster) gfoldUpdate(nav orbit.NavState, dt float64) (physics.Vec3, boo
 	g := &b.gfold
 	frame := b.newLandingFrame()
 	st := b.gfoldState(nav, frame)
-	engines := b.propulsion.Commissioned
-	if engines <= 0 {
-		engines = boosterLandingHigh
+	if b.landingPoweredPhase() && math.Hypot(st.Position.X, st.Position.Y) > 750.0 {
+		b.gfold.wideDivert = true
+	}
+	indices := b.runningEngineIndices()
+	engines := len(indices)
+	mask := b.landingEngineMask()
+	// A different group may use the old kinematics as a numerical reference,
+	// but must never fly the old commands, even near the end of the horizon.
+	changed := g.planMask != mask || g.group != b.propulsion.Commissioned
+	if engines == 0 {
+		g.traj = nil
+		return physics.Vec3{}, false
 	}
 
 	since := b.elapsed - g.solvedAt
@@ -899,20 +998,24 @@ func (b *Booster) gfoldUpdate(nav orbit.NavState, dt float64) (physics.Vec3, boo
 	timeToGo := 0.0
 	if g.traj != nil && g.traj.Status == gfold.StatusOptimal {
 		timeToGo = g.traj.TimeOfFlight() - since
+		if timeToGo <= 0 && (!b.gfoldUsesCaptureGate() || st.Position.Z > 18.0) {
+			g.traj = nil
+			timeToGo = 0
+		}
 	}
 
 	// Поводы пересчитать: решения ещё нет; истёк период; сменилась группа
 	// камер (обе границы тяги изменились скачком, и прежняя траектория
 	// может стать не просто неоптимальной, а недопустимой).
 	validPlan := g.traj != nil && g.traj.Status == gfold.StatusOptimal
-	need := g.group != engines
+	need := g.attemptedMask != mask || g.attemptedSize != b.propulsion.Commissioned
+	// A failed wide search costs more than tracking. Allow one extra
+	// interval, but never let exponential backoff consume the entire burn.
+	period := gfoldResolveInterval
 	if g.consecutiveFailures > 0 {
-		need = need || sinceAttempt >= gfoldRetryInterval(g.consecutiveFailures)
-	} else if validPlan {
-		need = need || since >= gfoldResolveInterval
-	} else {
-		need = need || sinceAttempt >= gfoldRetryInterval(g.consecutiveFailures)
+		period *= 2
 	}
+	need = need || sinceAttempt >= period
 
 	// Ниже этого остатка времени пересчитывать нечего (см. gfoldMinTimeToGo):
 	// добивается посадка по последней траектории с обратной связью.
@@ -920,7 +1023,7 @@ func (b *Booster) gfoldUpdate(nav orbit.NavState, dt float64) (physics.Vec3, boo
 	if b.gfoldUsesCaptureGate() {
 		minReplanTgo = 1.5
 	}
-	if g.traj != nil && g.traj.Status == gfold.StatusOptimal && timeToGo < minReplanTgo {
+	if !changed && validPlan && timeToGo < minReplanTgo {
 		need = false
 	}
 
@@ -930,13 +1033,14 @@ func (b *Booster) gfoldUpdate(nav orbit.NavState, dt float64) (physics.Vec3, boo
 			if g.gateAlongOffset <= 0 {
 				g.gateAlongOffset = captureHandoverAlongOffset
 			}
-			upright := nav.Position.Add(nav.Frame.Up.Scale(b.tower.LugHeight))
-			along, _, _ := b.tower.decompose(upright, b.elapsed)
-			targetAlong, _ := b.tower.trackedTarget(b.towerArmAcross)
+			along, across, _, acrossVel := b.captureTranslationalState(nav)
+			targetAlong, targetAcross := b.tower.trackedTarget(b.towerArmAcross)
 			relAlong := along - targetAlong
+			acrossErr := across - targetAcross
 			hCatch := b.catchAltitude(nav.Altitude)
-			if hCatch > captureBrakingHeight && hCatch < 260.0 && relAlong > 0 {
-				rayOffset := physics.Clamp(relAlong*(captureBrakingHeight/hCatch), 8.2, captureHandoverAlongOffset)
+			convergingAcross := math.Abs(acrossErr) <= 9.0 || (math.Abs(acrossErr) <= 18.0 && acrossErr*acrossVel <= 0)
+			if hCatch > captureBrakingHeight && hCatch < 260.0 && relAlong > 0 && convergingAcross {
+				rayOffset := physics.Clamp(relAlong*(captureBrakingHeight/hCatch), 2.5, captureHandoverAlongOffset)
 				if rayOffset < g.gateAlongOffset {
 					g.gateAlongOffset = rayOffset
 				}
@@ -945,25 +1049,42 @@ func (b *Booster) gfoldUpdate(nav orbit.NavState, dt float64) (physics.Vec3, boo
 		hint := timeToGo
 		wide := false
 		if hint < minReplanTgo {
-			// Опорного времени полёта нет (первое решение) — перебираем широко,
-			// чтобы планировщик видел весь допустимый конус времени полёта.
+			// Опорного времени полёта нет (первое решение или обновление
+			// истекшего горизонта) — перебираем широко по кинематической оценке.
 			if b.landingPoweredPhase() && st.Position.Z > 0 {
-				vAvg := 0.5 * (math.Max(-st.Velocity.Z, 20.0) + captureHandoverDescentSpeed)
-				hint = physics.Clamp(st.Position.Z/vAvg+6.5, 14.0, 24.0)
+				if b.captureApproachActive() {
+					hint = physics.Clamp(2*st.Position.Z/(math.Max(-st.Velocity.Z, 0)+captureContactSpeed), 1.5, 16)
+				} else if st.Position.Z <= 220.0 {
+					vAvg := 0.5 * (math.Max(-st.Velocity.Z, 11.5) + captureHandoverDescentSpeed)
+					hint = physics.Clamp(st.Position.Z/vAvg+1.0, 1.5, 16.0)
+				} else {
+					rHoriz := math.Hypot(st.Position.X, st.Position.Y)
+					vAvg := 0.5 * (math.Max(-st.Velocity.Z, 20.0) + captureHandoverDescentSpeed)
+					baseHint := st.Position.Z/vAvg + 6.5
+					maxHint := 24.0
+					if rHoriz > 750.0 {
+						tLatEst := 2.0 * math.Sqrt(rHoriz/3.4)
+						baseHint = math.Max(baseHint, 0.85*tLatEst+2.0)
+						maxHint = 38.0
+					}
+					hint = physics.Clamp(baseHint, 14.0, maxHint)
+				}
 			} else {
 				hint = float64(gfoldNodes) * gfoldStep(30)
 			}
 			wide = true
 		}
-		traj := b.gfoldSolve(nav, engines, b.runningEngineIndices(), hint, wide)
+		traj := b.gfoldSolve(nav, engines, indices, hint, wide)
 		g.attemptedAt = b.elapsed
-		g.group = engines
+		g.attemptedMask = mask
+		g.attemptedSize = b.propulsion.Commissioned
 		g.solves++
 		g.status = traj.Status
 		if traj.Status == gfold.StatusOptimal && traj.Miss <= b.gfoldAcceptanceTolerance() {
 			g.traj = traj
 			g.solvedAt = b.elapsed
-			g.group = engines
+			g.group = b.propulsion.Commissioned
+			g.planMask = mask
 			g.miss = traj.Miss
 			g.slack = traj.Slack
 			g.timeOfFlig = traj.TimeOfFlight()
@@ -990,10 +1111,10 @@ func (b *Booster) gfoldUpdate(nav orbit.NavState, dt float64) (physics.Vec3, boo
 			}
 			// Не сбрасываем уже действующую оптимальную траекторию при единичном
 			// сбое пересчёта, пока аппарат остаётся внутри трубки слежения и
-			// время плана не истекло (стандартная архитектура G-FOLD SpaceX):
+			// время плана не истекло:
 			// иначе один шумный такт решателя на высоте 2–3 км срывает ступень
 			// в резервный закон без физической причины.
-			if g.traj == nil || since >= g.traj.TimeOfFlight() || g.consecutiveFailures >= 2 || g.trackPos > 18.0 || g.trackVel > 8.0 {
+			if changed || g.traj == nil || since >= g.traj.TimeOfFlight() || g.trackPos > 18.0 || g.trackVel > 8.0 {
 				g.traj = nil
 			}
 			g.failures++
@@ -1010,7 +1131,8 @@ func (b *Booster) gfoldUpdate(nav orbit.NavState, dt float64) (physics.Vec3, boo
 	// а команда разворачивала тягу ВНИЗ. Такой план объявляется
 	// недействительным, и управление уходит на резервный закон
 	// (см. landingDesiredThrust).
-	if g.traj == nil || g.traj.Status != gfold.StatusOptimal || since > g.traj.TimeOfFlight() {
+	if g.planMask != mask || g.group != b.propulsion.Commissioned ||
+		g.traj == nil || g.traj.Status != gfold.StatusOptimal || since > g.traj.TimeOfFlight() {
 		return physics.Vec3{}, false
 	}
 	return b.gfoldTrack(frame, g.traj, st, since), true
@@ -1025,10 +1147,11 @@ func (b *Booster) gfoldUpdate(nav orbit.NavState, dt float64) (physics.Vec3, boo
 // ориентации τ_att ≈ 2ζ/ω_n: без обратной связи по фактическому боковому
 // ускорению фазовое запаздывание разворота 72-метровой ступени возбуждает
 // перелёт S-кривой на последних сотнях метров перед воротами захвата.
-func (b *Booster) gfoldTrack(_ landingFrame, traj *gfold.Trajectory, st gfold.State, since float64) physics.Vec3 {
-	accel, refPos, refVel := traj.Command(since)
+func (b *Booster) gfoldTrack(frame landingFrame, traj *gfold.Trajectory, st gfold.State, since float64) physics.Vec3 {
+	nowAccel, refPos, refVel := traj.Command(since)
+	accel := nowAccel
 	remToF := math.Max(traj.TimeOfFlight()-since, 0)
-	lead := math.Min(0.65, 0.22*math.Max(remToF-1.2, 0))
+	lead := math.Min(0.70, 0.24*math.Max(remToF-1.0, 0))
 	futureAccel, _, _ := traj.Command(since + lead)
 	accel.X, accel.Y = futureAccel.X, futureAccel.Y
 
@@ -1039,7 +1162,7 @@ func (b *Booster) gfoldTrack(_ landingFrame, traj *gfold.Trajectory, st gfold.St
 
 	omegaMax := 0.25
 	if bw := b.attitude.Config.Bandwidth; bw > 0 {
-		omegaMax = math.Min(bw/2, 0.45)
+		omegaMax = math.Min(bw/2, 0.46)
 	}
 	omega := math.Min(4/timeToGo, omegaMax)
 
@@ -1053,18 +1176,32 @@ func (b *Booster) gfoldTrack(_ landingFrame, traj *gfold.Trajectory, st gfold.St
 		Add(posErr.Scale(omega * omega)).
 		Add(velErr.Scale(2 * omega))
 
-	// Направление команды не выпускается за тот же конус, в котором
-	// решалась сама задача. Без этого ограничения обратная связь по
-	// большой ошибке способна развернуть требуемую тягу куда угодно, вплоть
-	// до направления ВНИЗ (наблюдалось: наклон до 150° от вертикали —
-	// аппарат разгонялся к воде вместо торможения). Ограничение по модулю
-	// такого не ловит: команда остаётся в границах тяги, будучи направлена
-	// в противоположную сторону.
-	//
-	// Урезается именно направление, модуль сохраняется: не хватает не
-	// тяги, а разрешённого наклона.
+	// The chamber vector can point opposite to the requested turn while
+	// the body is rotating. Measure its contribution rather than inferring
+	// it from body pitch or from the aerodynamic specific force.
+	if response, ok := b.landingResponse(frame); ok {
+		measured := b.attitude.ResultantThrust(b.propulsion.TotalThrust) / (b.dryMass() + b.sensedFuelMass)
+		actual := frame.projectVelocity(b.sensedThrustDirection(), b.elapsed).Scale(measured)
+		dv := response.preview(traj, since, lead, measured)
+		const kaLat = 0.22
+		cmd.X += kaLat*(nowAccel.X-actual.X) - omega*dv.X
+		cmd.Y += kaLat*(nowAccel.Y-actual.Y) - omega*dv.Y
+		if b.gfoldUsesCaptureGate() {
+			cmd = response.trackCaptureGate(st, b.gateHorizontalVelocity(frame), cmd)
+		}
+	}
+
 	refAltitude := b.gfoldAimPoint().Altitude + refPos.Z
-	return clampTilt(cmd, math.Min(b.gfold.tilt, landingUprightTiltLimit(b.landingStoppingHeight(refAltitude))))
+	trackTiltLim := math.Min(b.gfold.tilt, landingUprightTiltLimit(b.landingStoppingHeight(refAltitude)))
+	if b.gfoldUsesCaptureGate() {
+		hGate := math.Max(b.landingStoppingHeight(refAltitude)-captureBrakingHeight, 0)
+		trackGateCone := (18.5 + 7.5*physics.Clamp(hGate/180.0, 0, 1)) * physics.DegToRad
+		if hGate < 45.0 {
+			trackGateCone = (6.5 + 13.875*(hGate/45.0)) * physics.DegToRad
+		}
+		trackTiltLim = math.Min(trackTiltLim, trackGateCone)
+	}
+	return clampTilt(cmd, trackTiltLim)
 }
 
 // clampTilt возвращает вектор, отклонённый от вертикали не более чем на
@@ -1112,7 +1249,7 @@ func (b *Booster) gfoldDesiredThrust(nav orbit.NavState, dt float64) (physics.Ve
 
 	thrust := accel.Scale(mass)
 	perEngine := vehicle.ThrustAtAltitude(b.Config.FirstStage, physics.Atmosphere(nav.Altitude).Pressure)
-	engines := float64(b.propulsion.Commissioned)
+	engines := float64(b.propulsion.RunningEngines())
 	if perEngine > 0 && engines > 0 {
 		minThrottle := b.minimumPhysicalThrustFraction()
 		hi := perEngine * engines
@@ -1134,7 +1271,7 @@ func (b *Booster) gfoldDesiredThrust(nav orbit.NavState, dt float64) (physics.Ve
 // импульса. Вызывается РОВНО ОДИН РАЗ за такт — из updatePhase, до выбора
 // группы камер (см. поле gfoldGuidance.command).
 func (b *Booster) updateLandingGuidance(nav orbit.NavState, dt float64) {
-	if b.captureApproachActive() {
+	if b.captureApproachActive() && b.catchAltitude(nav.Altitude) <= captureVerticalFinalFloor {
 		b.gfold.valid = false
 		return
 	}
@@ -1146,11 +1283,8 @@ func (b *Booster) updateLandingGuidance(nav orbit.NavState, dt float64) {
 // optimal": a plan for the old engine group, an expired plan, or a command
 // with invalid components must never reach the actuators.
 func (b *Booster) gfoldCommandUsable() bool {
-	if b.captureApproachActive() {
-		return false
-	}
 	if !b.landingPoweredPhase() || !b.gfold.valid ||
-		b.gfold.group != b.propulsion.Commissioned || !b.gfoldPlanUsable() {
+		b.gfold.group != b.propulsion.Commissioned || b.gfold.planMask != b.landingEngineMask() || !b.gfoldPlanUsable() {
 		return false
 	}
 	v := b.gfold.command
@@ -1165,7 +1299,7 @@ func (b *Booster) gfoldFallbackReason() string {
 		return "catch_missed"
 	case b.gfold.solves == 0:
 		return "no_solution_yet"
-	case b.gfold.group != b.propulsion.Commissioned:
+	case b.gfold.group != b.propulsion.Commissioned || b.gfold.planMask != b.landingEngineMask():
 		return "engine_group_changed"
 	case b.gfold.lastFailureReason != "":
 		return b.gfold.lastFailureReason
@@ -1217,37 +1351,6 @@ func (b *Booster) prepareLandingActuatorCommand(nav orbit.NavState) {
 			b.elapsed, source, reason, b.propulsion.Commissioned)
 	}
 	b.landingGuidanceSource, b.landingFallbackReason = source, reason
-}
-
-// gfoldReachable — необходимое (но не достаточное) условие того, что
-// площадка вообще достижима: существует ли время t, за которое аппарат,
-// разгоняясь В ЛЮБУЮ сторону предельной тягой, успевает свести расхождение
-// с целью к нулю.
-//
-//	‖r_цель − r₀ − v₀·t − ½·g·t²‖ ≤ ½·(ρ₂/m)·t²
-//
-// Это ослабление настоящей задачи: отброшены нижняя граница тяги, расход
-// массы, сопротивление, ограничение на угол тяги и посадочный конус —
-// то есть множество достижимых точек здесь заведомо ШИРЕ настоящего. Если
-// условие не выполняется, решения нет наверняка, и запускать решатель
-// незачем. Проверка стоит микросекунды против десятков миллисекунд на
-// решение, а на пассивном участке она отсекает большую часть проверок.
-func gfoldReachable(st gfold.State, gravity physics.Vec3, aMax, tMin, tMax float64) bool {
-	if aMax <= 0 || tMax <= tMin {
-		return false
-	}
-	const samples = 24
-	for i := 0; i <= samples; i++ {
-		t := tMin + (tMax-tMin)*float64(i)/samples
-		if t <= 0 {
-			continue
-		}
-		drift := st.Position.Add(st.Velocity.Scale(t)).Add(gravity.Scale(t * t / 2))
-		if drift.Norm() <= 0.5*aMax*t*t {
-			return true
-		}
-	}
-	return false
 }
 
 // gfoldIgnitionReady решает, пора ли зажигать посадочный импульс.
@@ -1326,8 +1429,7 @@ func (b *Booster) landingIgnitionThreshold(nav orbit.NavState) (float64, bool) {
 	// камер (4.02 МН) против веса (3.08 МН) — и ступень ПОШЛА ВВЕРХ,
 	// набрав полсотни метров, пока не потеряла ориентацию. Запас на
 	// разворот при этом не понадобился: к розжигу корпус был уже
-	// развёрнут (наклон 5.5°) — его доворачивает пассивный участок
-	// (landingAlignPending), а не посадочный импульс.
+	// развёрнут (наклон 5.5°).
 	// Never ignite above the upper edge of the current group's feasible band:
 	// even minimum throttle would stop the vehicle before the catch plane.
 	// The attitude lead belongs in the pre-ignition Coast guidance and must not
@@ -1442,13 +1544,15 @@ func (b *Booster) lateralIgnitionAltitude(nav orbit.NavState, verticalAltitude f
 
 	dFull := landingStoppingDistance(descent, aMax)
 	dTarget := landingStoppingDistance(descent, target)
-	const spoolLeadTime = 0.8
-	alt := verticalAltitude + math.Max(0, dTarget-dFull) + 0.5*descent*spoolLeadTime
+	// predictLanding already includes chamber response in verticalAltitude.
+	alt := verticalAltitude + math.Max(0, dTarget-dFull)
 
 	// В нижних слоях атмосферы решаем связанную пространственно-временную задачу
 	// входа в ворота Mechazilla: минимальное время бокового манёвра Понтрягина
 	// переводится в высоту двухступенчатого вертикального торможения 13→5 камер.
-	if nav.Altitude < 8000.0 {
+	// Introduce the lateral forecast continuously over a braking distance.
+	const lateralForecastTop = 8000.0
+	if nav.Altitude < lateralForecastTop {
 		posErr := b.coastPredPosErr
 		velErr := b.coastPredVelErr
 		tgoPred := b.coastPredTgo
@@ -1468,14 +1572,17 @@ func (b *Booster) lateralIgnitionAltitude(nav orbit.NavState, verticalAltitude f
 			targetGateVel = nav.Frame.East.Scale(ve).Add(nav.Frame.North.Scale(vn))
 		}
 
-		const ignSpoolTime = 0.50
+		const ignSpoolTime = 0.5 * boosterIgnitionLeadTime
 		posGate := posErr.Sub(mouthBias)
 		velGate := velErr.Sub(targetGateVel)
 
 		v0 := math.Max(descent, captureHandoverDescentSpeed)
 		vGate := captureHandoverDescentSpeed
 		vHandover13 := math.Min(v0, math.Max(0.38*v0, 95.0))
-		a1 := physics.Clamp(0.572*aMax, 24.5, 44.9)
+		// Use the same net deceleration budget as the vertical stopping
+		// calculation above. A second derating here counted the steering
+		// reserve twice and added a long low-thrust coast after cutback.
+		a1 := target
 		t1 := 0.0
 		if v0 > vHandover13 && a1 > 0 {
 			t1 = (v0 - vHandover13) / a1
@@ -1507,7 +1614,8 @@ func (b *Booster) lateralIgnitionAltitude(nav orbit.NavState, verticalAltitude f
 		drop1 := v0*ignSpoolTime + 0.5*(v0+vHandover13)*t1
 		drop2 := 0.528 * (vHandover13 + vGate) * t2
 		divertAlt := gateAlt + drop1 + drop2
-		alt = math.Max(alt, math.Max(coneAlt, divertAlt))
+		weight := smoothstep(0, math.Max(dFull, 1), lateralForecastTop-nav.Altitude)
+		alt += weight * math.Max(0, math.Max(coneAlt, divertAlt)-alt)
 	}
 
 	return alt
@@ -1636,31 +1744,3 @@ func (b *Booster) gfoldPlanUsable() bool {
 	// касания — нет.
 	return b.gfold.miss <= b.gfoldAcceptanceTolerance()
 }
-
-// gfoldRetryInterval — выдержка до следующей попытки решить задачу
-// наведения, с, по числу отказов подряд.
-//
-// При нормальной работе — штатный период пересчёта. После отказов интервал
-// удваивается с каждым разом до gfoldMaxRetryInterval: задача, которая не
-// решилась сейчас, почти наверняка не решится и через две секунды —
-// состояние за это время меняется несопоставимо меньше, чем нужно, чтобы
-// неразрешимая постановка стала разрешимой.
-//
-// Это не только экономия. Отказ стоит дороже удачи: не сошедшийся перебор
-// по времени полёта запускает ещё и широкий, вчетверо более дорогой (см.
-// gfoldSolve). Без выдержки участок, на котором задача не даётся, съедал
-// больше машинного времени, чем весь остальной полёт (измерено: полный
-// прогон под -race переставал укладываться в десять минут против прежних
-// семи секунд).
-func gfoldRetryInterval(failures int) float64 {
-	interval := gfoldResolveInterval
-	for i := 0; i < failures && interval < gfoldMaxRetryInterval; i++ {
-		interval *= 2
-	}
-	return math.Min(interval, gfoldMaxRetryInterval)
-}
-
-// gfoldMaxRetryInterval — предел выдержки между попытками, с. Дальше
-// растягивать нельзя: состояние всё-таки меняется, и задача, неразрешимая
-// минуту назад, может стать разрешимой.
-const gfoldMaxRetryInterval = 30.0

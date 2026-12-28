@@ -232,8 +232,9 @@ func (s *Simulation) updateEntry(nav orbit.NavState) {
 		// Три камеры на этом участке жгли бы по тонне компонентов в секунду
 		// впустую: разворот занимает десятки секунд, и корабль приходил
 		// к площадке с пустыми баками.
-		s.startLandingEngines(1)
-		s.landingThrottle = landingFlipThrottle
+		flipEngines, flipThrottle := s.landingFlipSetting()
+		s.startLandingEngines(flipEngines)
+		s.landingThrottle = flipThrottle
 
 		// Задние плавники складываются первыми.
 		//
@@ -244,8 +245,8 @@ func (s *Simulation) updateEntry(nav orbit.NavState) {
 		s.stowFlaps("aft")
 
 		log.Printf("🔄 Разворот перед посадкой на T+%.1f с: высота %.0f м, "+
-			"снижение %.0f м/с, зажигание одной камеры, задние плавники сложены",
-			s.elapsed, nav.Altitude, -s.state.RadialVelocity())
+			"снижение %.0f м/с, камер разворота %d, задние плавники сложены",
+			s.elapsed, nav.Altitude, -s.state.RadialVelocity(), flipEngines)
 	}
 }
 
@@ -255,6 +256,14 @@ func (s *Simulation) updateEntry(nav orbit.NavState) {
 // от качания камер, а он есть лишь тогда, когда камеры работают. Тяга при этом
 // держится небольшой — задача развернуться, а не подскочить.
 const landingFlipThrottle = 0.65
+
+func (s *Simulation) landingFlipSetting() (engines int, throttle float64) {
+	mass := s.dryMass + s.state.FuelMass
+	if mass > 190000 && s.landingEngineCount() >= 2 {
+		return 2, 0.85
+	}
+	return 1, landingFlipThrottle
+}
 
 // flipAltitude возвращает высоту начала разворота.
 func (s *Simulation) flipAltitude(nav orbit.NavState) float64 {
@@ -313,7 +322,7 @@ func (s *Simulation) landingThrust(nav orbit.NavState) float64 {
 
 // updateLandingFlip доворачивает корпус в вертикаль и переходит к торможению.
 func (s *Simulation) updateLandingFlip(nav orbit.NavState) {
-	s.landingThrottle = landingFlipThrottle
+	_, s.landingThrottle = s.landingFlipSetting()
 
 	// К торможению переходим по высоте, а не по завершению разворота: ждать
 	// идеальной вертикали, падая со скоростью в сотни метров в секунду,

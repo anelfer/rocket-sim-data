@@ -128,6 +128,7 @@ type Chamber struct {
 	State CombustionState
 
 	// Пульсации давления.
+	NoiseScale      float64 // множитель возбуждения пульсаций, 1 — штатный
 	oscillation     float64
 	oscillationRate float64
 	dominantFreq    float64
@@ -156,6 +157,7 @@ func NewChamber(cfg ChamberConfig, pair PropellantPair, rng *rand.Rand, sampleRa
 		Temperature:     288,
 		StabilityMargin: 1,
 		CStarEfficiency: cfg.BaselineCStarEfficiency,
+		NoiseScale:      1,
 		dominantFreq:    cfg.ChugFrequency,
 		spectrum:        NewSpectrumAnalyzer(spectrumSize, sampleRate),
 		rng:             rng,
@@ -487,7 +489,7 @@ func (c *Chamber) integrateOscillator(dt, freq float64, ov control.ChamberOverri
 
 	// Возбуждение — широкополосный шум горения, пропорциональный давлению.
 	forcing := c.rng.NormFloat64() * c.MeanPressure * 0.35 * omega *
-		ov.OscillationFactor.Or(1)
+		c.NoiseScale * ov.OscillationFactor.Or(1)
 
 	accel := forcing - 2*zeta*omega*c.oscillationRate - omega*omega*c.oscillation
 	c.oscillationRate += accel * dt

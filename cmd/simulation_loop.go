@@ -18,32 +18,24 @@ import (
 // их при каждом старте значило бы терять контекст работы.
 // -----------------------------------------------------------------------------
 
-// selectedProfile — профиль носителя для следующего прогона.
-//
-// Менять носитель на лету нельзя: от него зависят массы, геометрия, азимут
-// пуска и состав двигательной установки. Выбор запоминается и применяется
-// при следующем запуске.
-// Заправка тоже задаётся до пуска и хранится долей от штатной: в долях она
-// переживает смену носителя, а в тоннах пришлось бы пересчитывать её при
-// каждом переключении профиля.
+// Настройки следующего пуска. При смене носителя заправка, сухие массы
+// и параметры приборов возвращаются к номиналу выбранного профиля.
 var (
 	profileMu sync.RWMutex
-	profileID = vehicle.DefaultProfile().ID
+	launch    = nominalLaunch(vehicle.DefaultProfile())
 	missionID = vehicle.DefaultMission().ID
-	fuelLoad  = [2]float64{1, 1}
 )
 
 // SetProfile запоминает профиль носителя.
 func setProfile(id string) bool {
-	if _, ok := vehicle.ProfileByID(id); !ok {
+	p, ok := vehicle.ProfileByID(id)
+	if !ok {
 		return false
 	}
 	profileMu.Lock()
-	profileID = id
-
-	// Новый носитель заправляется штатно: доля от прежнего к его бакам
-	// отношения не имеет.
-	fuelLoad = [2]float64{1, 1}
+	if launch.Profile != id {
+		launch = nominalLaunch(p)
+	}
 	profileMu.Unlock()
 	return true
 }
@@ -81,22 +73,14 @@ func setFuelLoad(stage int, fraction float64) bool {
 		return false
 	}
 	profileMu.Lock()
-	fuelLoad[stage-1] = fraction
+	launch.FuelLoad[stage-1] = fraction
 	profileMu.Unlock()
 	return true
 }
 
-// fuelLoads возвращает заданную заправку обеих ступеней.
-func fuelLoads() [2]float64 {
-	profileMu.RLock()
-	defer profileMu.RUnlock()
-	return fuelLoad
-}
-
-// currentProfile возвращает выбранный профиль.
 func currentProfile() vehicle.Profile {
 	profileMu.RLock()
-	id := profileID
+	id := launch.Profile
 	profileMu.RUnlock()
 
 	if p, ok := vehicle.ProfileByID(id); ok {
@@ -112,18 +96,8 @@ func currentProfile() vehicle.Profile {
 // тяговооружённость, момент выработки баков и дальность. Отдельного «уровня
 // топлива» в обход физики не существует.
 func currentConfig() vehicle.Config {
-	cfg := currentMission().Apply(currentProfile().Config())
-	load := fuelLoads()
-
-	cfg.FirstStage.FuelMass *= load[0]
-	cfg.SecondStage.FuelMass *= load[1]
-
-	// Резерв на возврат не может превышать оставшийся запас: при неполной
-	// заправке ступень обязана отдать под работу двигателей хоть что-то.
-	if r := cfg.FirstStage.FuelReserve; r > cfg.FirstStage.FuelMass*0.9 {
-		cfg.FirstStage.FuelReserve = cfg.FirstStage.FuelMass * 0.9
-	}
-	return cfg
+	l, m := nextLaunch()
+	return l.config(m)
 }
 
 // simulationLoop ждёт команду старта и запускает симуляцию.
@@ -137,15 +111,17 @@ func simulationLoop() {
 			scale, run = old.Scale(), old.RunNumber()
 		}
 
-		profile, cfg := currentProfile(), currentConfig()
-		sim := simulator.NewSimulationWithConfig(cfg, simulator.DefaultTimeConfig())
+		settings, mission := nextLaunch()
+		profile, _ := vehicle.ProfileByID(settings.Profile)
+		cfg := settings.config(mission)
+		sim := simulator.NewSimulationWithSeed(cfg, simulator.DefaultTimeConfig(), settings.seed())
 		sim.SetScale(scale)
 		sim.SetRunNumber(run + 1)
 
 		simulator.SetCurrentSimulation(sim)
 		log.Printf("Starting simulation: %s, задание «%s», заправка %.0f/%.0f т, "+
 			"прогон №%d, скорость %g×",
-			profile.Title, currentMission().Title, cfg.FirstStage.FuelMass/1000,
+			profile.Title, mission.Title, cfg.FirstStage.FuelMass/1000,
 			cfg.SecondStage.FuelMass/1000, run+1, scale)
 
 		sim.Run()

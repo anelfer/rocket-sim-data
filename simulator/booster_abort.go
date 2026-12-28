@@ -143,6 +143,11 @@ func (b *Booster) updateLandingAbort(nav orbit.NavState) {
 		return
 	}
 	if nav.Altitude <= landingAbortMinAltitude {
+		// A long divert is no longer reachable. Inhibit closure on a
+		// sustained loss of powered guidance rather than retargeting the pad.
+		if b.landingPoweredPhase() && !b.captureStaging && b.gfold.consecutiveFailures >= landingAbortGuidanceFailures && !b.gfoldCommandUsable() {
+			b.abandonCapture(nav, landingAbortGuidance)
+		}
 		return
 	}
 	if vz, _ := descentComponents(nav); vz <= 0 {
@@ -214,15 +219,7 @@ func (b *Booster) landingAbortReason(nav orbit.NavState) landingAbortReason {
 	// воды будет нечем.
 	terminal := b.terminalLandingEngineCount()
 
-	// Пауза удержания высоты — не потеря камер. В режиме импульсного
-	// зависания (updateHoverPulse) камеры гасятся ПО КОМАНДЕ, потому что их
-	// минимальная тяга больше веса, и через секунду-другую зажигаются
-	// снова. Счёт живых камер в этот момент равен нулю, и без этой оговорки
-	// увод объявлялся на первой же паузе: замерено на живом прогоне —
-	// «не собрать терминальную группу камер» на высоте 75 м при снижении
-	// 0 м/с и остатке 37.8 т, то есть у полностью исправной ступени,
-	// висящей ровно так, как задумано.
-	if b.landingPoweredPhase() && !b.hoverPaused {
+	if b.landingPoweredPhase() {
 		if live := b.propulsion.Commissioned - b.propulsion.EnginesOut; live < terminal {
 			return landingAbortEngines
 		}
@@ -295,6 +292,8 @@ func (b *Booster) declareLandingAbort(nav orbit.NavState, reason landingAbortRea
 		return
 	}
 	b.abortReason = reason
+	b.plan.Decision = landingAborted
+	b.plan.Reason = reason
 	b.abortAt = b.elapsed
 
 	pad := physics.GeodeticToECEF(b.launchTarget)
@@ -316,17 +315,14 @@ func (b *Booster) declareLandingAbort(nav orbit.NavState, reason landingAbortRea
 	up := pad.Unit()
 	away := here.Sub(pad)
 	away = away.Sub(up.Scale(away.Dot(up)))
-	if away.Norm() < 1 {
-		// Ступень ровно над площадкой — уводить некуда по направлению
-		// подхода; уводим по восточной оси местного горизонта.
-		away = nav.Frame.East
+	// Keep the target offshore (positive launch azimuth) even if the
+	// predicted impact lies behind the tower. Preserve crossrange.
+	offshore := b.tower.along
+	if offshore.Norm() < 0.9 {
+		offshore = physics.NewLocalFrame(pad).East
 	}
-	// Разрешённая зона — не ближе landingAbortDivertRange от площадки.
-	// Если ступень уже дальше, ближайшая точка зоны — прямо под ней, и
-	// тянуть её куда-то ещё незачем; если ближе — надо отойти наружу.
-	// Обратное (Min вместо Max) означало бы увод К площадке, то есть
-	// ровно противоположное уводу.
-	divert := pad.Add(away.Unit().Scale(math.Max(away.Norm(), landingAbortDivertRange)))
+	away = away.Add(offshore.Scale(math.Max(0, landingAbortDivertRange-away.Dot(offshore))))
+	divert := pad.Add(away)
 
 	b.abortTarget = physics.ECEFToGeodetic(divert)
 	b.abortTarget.Altitude = b.launchTarget.Altitude
@@ -338,7 +334,7 @@ func (b *Booster) declareLandingAbort(nav orbit.NavState, reason landingAbortRea
 		"точка приводнения перенесена на %.0f м от площадки",
 		b.elapsed, reason, nav.Altitude, -nav.RadialVelocity,
 		b.propulsion.PropellantMass()/1000,
-		math.Min(away.Norm(), landingAbortDivertRange))
+		away.Norm())
 }
 
 // abandonCapture ends a low-altitude approach. The remaining impulse controls
@@ -416,4 +412,57 @@ func (b *Booster) updateMissedCaptureEngines(nav orbit.NavState, dt float64) {
 		b.setEngineGroup(0)
 		log.Printf("Двигатели выключены на T+%.1f с: минимальная тяга не позволяет снижаться после отмены захвата", b.elapsed)
 	}
+}
+
+// checkReturnClearance is the long-range decision at engine cutoff. No
+// short-range laser observations are assumed here. A later tower reply
+// is independently required before closing the arms.
+func (b *Booster) checkReturnClearance(nav orbit.NavState) {
+	if b.returnChecked || b.abortReason != landingAbortNone {
+		return
+	}
+	b.returnChecked = true
+	t := b.tower
+	if len(b.landingGroupIndices) == 0 || b.dryMass() <= 0 || b.sensedFuelMass <= 0 {
+		b.declareLandingAbort(nav, landingAbortUnreachable)
+		return
+	}
+	reason := landingAbortNone
+	mass := b.dryMass() + b.sensedFuelMass
+	thrust := b.attitude.ResultantThrust(b.propulsion.TotalThrust)
+	forecast := boostbackRundownState(nav, b.sensedThrustDirection().Scale(thrust/mass), 0)
+	miss, flight, ok := b.boostbackHandoverForecast(forecast, forecast.Time, b.ignitionAlignDelay(forecast))
+	b.returnMiss = miss.Norm()
+	// Propellant-limited velocity budget after atmospheric braking. Reserve
+	// the terminal impulse before allowing an along/cross correction.
+	isp := b.Config.FirstStage.SeaLevelISP
+	dv := isp * physics.G0 * math.Log(mass/b.dryMass()) / landingPlanFuelMargin
+	intercept, found := b.predictCoastIntercept(forecast, boostbackHandoverAltitude, 0, b.ignitionAlignDelay(forecast))
+	descent := math.Max(0, -intercept.Velocity.Dot(intercept.Position.Unit()))
+	brakeTime := 2 * boostbackHandoverAltitude / math.Max(descent, 1)
+	available := dv - descent - physics.G0*brakeTime
+	healthy := 0
+	for _, i := range b.landingGroupIndices[0] {
+		if !b.propulsion.Engines[i].BurnedThrough() {
+			healthy++
+		}
+	}
+	switch {
+	case t.ArmCloseSpeed <= 0 || t.ArmTrackAccel <= 0 || t.ArmTrackSpeed <= 0 || t.ArmLength < t.ArmReach-t.TowerWidth/2 || t.ArmGap/2 >= t.BodyRadius+t.LugProjection:
+		reason = landingAbortCaptureLink
+	case healthy < b.terminalLandingEngineCount():
+		reason = landingAbortEngines
+	case !found || !ok || flight <= 0 || !miss.IsFinite():
+		reason = landingAbortUnreachable
+	case available <= 0:
+		reason = landingAbortFuel
+	case b.returnMiss > available*flight:
+		reason = landingAbortUnreachable
+	}
+	if reason != landingAbortNone {
+		b.declareLandingAbort(nav, reason)
+		return
+	}
+	b.plan.Decision = landingCommitted
+	log.Printf("Return clearance T+%.2f: predicted miss %.0f m, remaining correction budget %.1f m/s", b.elapsed, b.returnMiss, available)
 }

@@ -514,6 +514,7 @@ function renderSnapshot(s) {
   $('#stat-real').textContent  = clock(s.realTime);
   $('#stat-phase').textContent = s.phase || '—';
   $('#stat-run').textContent   = `№${s.runNumber}`;
+  $('#stat-weather').textContent = Number.isSafeInteger(s.seed) ? String(s.seed) : '—';
   $('#stat-scenario').textContent = s.scenario || '—';
   $('#speed').value = String(s.scale);
 
@@ -1647,7 +1648,7 @@ function renderVehicleTabs() {
 }
 
 /* Компактная карточка бустера: фаза возврата и цифры, которых нет у корабля
-   (решётчатые рули вместо плавников, приводнение вместо посадки на опоры).
+   (решётчатые рули и захват башней).
    Двигатели/насосы/параметры/воздействия бустер показывает в тех же
    карточках, что и корабль (#ship-cards), просто на своих данных —
    activeEngines()/activeValues()/... выше переключают источник по S.vehicle;
@@ -2510,6 +2511,143 @@ function runScenarioTick(modelTime) {
     `выполнено ${fired} из ${sc.steps.length}, T+${num(elapsed, 1)} с`;
 
   if (fired === sc.steps.length) S.scenarioRun = null;
+}
+
+/* ===========================================================================
+   Условия следующего пуска
+   =========================================================================== */
+
+function bindLaunchSettings() {
+  const dialog = $('#launch-settings');
+  const form = $('#launch-form');
+  const openButton = $('#btn-launch-settings');
+  const error = $('#launch-error');
+  const engines = [
+    ['combustion', 'Полнота сгорания', 70, 100],
+    ['fuelPump', 'КПД насоса горючего', 50, 130],
+    ['oxPump', 'КПД насоса окислителя', 50, 130],
+    ['gasGenerator', 'Расход газогенератора', 50, 150],
+    ['rotorImbalance', 'Дисбаланс ротора'],
+    ['chamberNoise', 'Колебания давления в камере'],
+  ];
+  const sensors = [
+    ['gnss', 'GNSS · положение и скорость'],
+    ['gyro', 'Гироскоп · угловая скорость'],
+    ['attitude', 'Ориентация корпуса'],
+    ['accelerometer', 'Акселерометр · ускорение'],
+    ['tower', 'Положение и скорость относительно башни'],
+    ['propellant', 'Остаток топлива'],
+    ['engineSensors', 'Датчики двигателей'],
+  ];
+  let settings;
+  let saving = false;
+
+  function field(group, name, title, value, min = 0, max = 500, unit = '%') {
+    const label = el('label');
+    const caption = el('span', null, title);
+    const input = el('input');
+    Object.assign(input, {
+      name, type: 'number', required: true, min, max, step: 'any',
+      title: `Допустимый диапазон от ${min} до ${max} ${unit}`,
+      value: Number(value.toPrecision(14)),
+    });
+    label.append(caption, input, unit);
+    group.append(label);
+    return { caption, input };
+  }
+
+  function populate(defaults = false) {
+    error.textContent = '';
+    form.elements.weatherSeed.value = defaults ? '' : (settings.weatherSeed ?? '');
+    form.elements.randomFailures.checked = !defaults && settings.manual.randomFailures;
+    const stages = $('#launch-stages');
+    stages.replaceChildren();
+    settings.nominalDryMassKg.forEach((nominal, i) => {
+      const tons = (defaults ? nominal : settings.dryMassKg[i]) / 1000;
+      field(stages, 'mass' + i, `Сухая масса ступени ${i + 1}`, tons, nominal / 2000, nominal * 1.5 / 1000, 'т');
+      const { caption, input } = field(stages, 'fuel' + i, `Заправка ступени ${i + 1}`,
+        defaults ? 100 : settings.fuelLoad[i] * 100, 0, 120);
+      const full = S.fuelLoad?.stages?.find(s => s.stage === i + 1)?.nominal;
+      if (full) {
+        const mass = el('small');
+        caption.append(mass);
+        input.oninput = () => {
+          const fraction = input.valueAsNumber / 100;
+          mass.textContent = input.validity.valid ? num(full * fraction / 1000, 2) + ' т' : '—';
+        };
+        input.oninput();
+      }
+    });
+    for (const [id, fields] of [['#launch-engines', engines], ['#launch-sensors', sensors]]) {
+      const section = $(id);
+      section.replaceChildren();
+      for (const [key, title, min, max] of fields) {
+        field(section, key, title, defaults ? 100 : settings.manual[key] * 100, min, max);
+      }
+    }
+    $('.scroll', form).scrollTop = 0;
+  }
+
+  // Забираем свежую заправку после любых изменений ползунков на разрезе.
+  openButton.onclick = async () => {
+    openButton.disabled = true;
+    try {
+      const response = await fetch('/api/vehicle/settings', { cache: 'no-store' });
+      if (!response.ok) throw new Error(await response.text());
+      settings = await response.json();
+      if (settings.profile !== $('#profile').value) {
+        throw new Error('Носитель изменился. Обновите страницу.');
+      }
+      $('#launch-profile').textContent = $('#profile').selectedOptions[0].textContent;
+      populate();
+      dialog.showModal();
+    } catch (e) {
+      toast('err', 'Не удалось загрузить условия пуска', e.message);
+    } finally {
+      openButton.disabled = false;
+    }
+  };
+  $('#launch-defaults').onclick = () => populate(true);
+  $('#launch-cancel').onclick = () => dialog.close();
+  dialog.oncancel = e => { if (saving) e.preventDefault(); };
+  dialog.onclose = () => openButton.focus();
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (saving) return;
+    const controls = form.elements;
+    const payload = {
+      profile: settings.profile,
+      nominalDryMassKg: settings.nominalDryMassKg,
+      weatherSeed: controls.weatherSeed.value === '' ? null : controls.weatherSeed.valueAsNumber,
+      dryMassKg: [0, 1].map(i => controls['mass' + i].valueAsNumber * 1000),
+      fuelLoad: [0, 1].map(i => controls['fuel' + i].valueAsNumber / 100),
+      manual: { randomFailures: controls.randomFailures.checked },
+    };
+    for (const [key] of [...engines, ...sensors]) {
+      payload.manual[key] = controls[key].valueAsNumber / 100;
+    }
+    saving = true;
+    error.textContent = '';
+    const lock = $$('fieldset, button', form);
+    lock.forEach(node => { node.disabled = true; });
+    try {
+      const response = await fetch('/api/vehicle/settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const saved = await response.json();
+      dialog.close();
+      toast('ok', 'Условия следующего пуска сохранены',
+        saved.weatherSeed === null ? 'При каждом старте будет новая погода.' : `Сид погоды ${saved.weatherSeed}`);
+      loadLayout();
+    } catch (e) {
+      error.textContent = e.message || 'Не удалось сохранить условия пуска.';
+    } finally {
+      lock.forEach(node => { node.disabled = false; });
+      saving = false;
+    }
+  };
 }
 
 /* ===========================================================================
@@ -3790,6 +3928,7 @@ function setupPaneCollapse() {
 
 function bindControls() {
   setupPaneCollapse();
+  bindLaunchSettings();
 
   // Делегированный обработчик нажатия по блоку двигателей.
   //
@@ -4033,7 +4172,7 @@ function bindControls() {
 
   // Клавиши: управление ходом симуляции без мыши.
   document.addEventListener('keydown', e => {
-    if (e.target.matches('input, select, textarea')) return;
+    if ($('#launch-settings').open || e.target.matches('input, select, textarea')) return;
     switch (e.key) {
       case ' ': e.preventDefault();
         (S.snapshot?.runState === 'running') ? action('pause') : action('resume');

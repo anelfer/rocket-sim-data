@@ -40,6 +40,10 @@ func TestTerminalCaptureAbort(t *testing.T) {
 			b.captureStartedAt = elapsed - tc.attemptAge
 			b.towerLink = !tc.linkLost
 			b.setEngineGroup(boosterLandingMid)
+			b.towerObsFresh = true
+			b.returnChecked = true
+			b.plan.Decision = landingCommitted
+			b.exchangeTowerStatus()
 			nav := orbit.NewNavState(position, velocity, physics.Vec3{}, b.dryMass()+b.state.FuelMass,
 				0, cfgVacuumISP(b.Config), elapsed, orbit.PhaseEntry)
 
@@ -243,5 +247,23 @@ func TestAbortNeedsConfirmation(t *testing.T) {
 	b3, _ := boosterInCoast(t, 1)
 	if r := b3.abortTick.confirm(b3.elapsed, landingAbortEngines); r != landingAbortEngines {
 		t.Errorf("потеря камер отложена на подтверждение: %v", r)
+	}
+}
+
+func TestReturnClearanceRejectsUnavailableTowerAtCutoff(t *testing.T) {
+	const elapsed = 182.0
+	pos := physics.Vec3{X: physics.EarthRadius + 84000}
+	vel := physics.Vec3{X: 310, Y: 500}
+	b := newTestBooster(t, pos, vel, elapsed)
+	b.tower.ArmCloseSpeed = 0
+	nav := orbit.NewNavState(pos, vel, physics.Vec3{}, b.dryMass()+b.sensedFuelMass, 0, 0, elapsed, orbit.PhaseEntry)
+	b.checkReturnClearance(nav)
+	if b.abortReason != landingAbortCaptureLink || b.plan.Decision != landingAborted || b.abortAt != elapsed {
+		t.Fatalf("bad tower not rejected at cutoff: %v", b.abortReason)
+	}
+	b.tower.ArmCloseSpeed = catchArmCloseSpeed
+	b.checkReturnClearance(nav)
+	if b.plan.Decision != landingAborted || b.towerGo() {
+		t.Fatal("abort was reversed")
 	}
 }

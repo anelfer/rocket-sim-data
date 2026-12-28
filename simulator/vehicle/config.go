@@ -64,7 +64,11 @@ type StageConfig struct {
 
 // Config — конфигурация носителя целиком.
 type Config struct {
-	Name string
+	// Launch labels belong to this flight, even when the next is edited.
+	ProfileID string
+	MissionID string
+	Manual    ManualSettings
+	Name      string
 
 	FirstStage  StageConfig
 	SecondStage StageConfig
@@ -163,12 +167,15 @@ type Config struct {
 	// MECOMinAltitude — минимальная высота выключения первой ступени, м.
 	MECOMinAltitude float64
 
-	// FirstStagePostMaxQThrottle caps the ascent command after Max Q.
-	// Zero selects the guidance system's default limit.
-	FirstStagePostMaxQThrottle float64
+	// AscentThrottle limits first-stage throttle only. Zero uses the common GNC limit.
+	AscentThrottle float64
 
-	// StageSeparationDelay — пауза между MECO и запуском второй ступени, с.
+	// StageSeparationDelay — интервал от MECO до физического разделения, с.
 	StageSeparationDelay float64
+
+	// MaxAxialAcceleration — предельная продольная перегрузка на выведении, м/с².
+	// Ноль оставляет значение по умолчанию из GNCConfig (4.5 g).
+	MaxAxialAcceleration float64
 
 	// PitchProgramStretch — растяжение программы тангажа по высоте.
 	//
@@ -245,7 +252,8 @@ func (c Config) SecondStageDryMass() float64 {
 // Falcon9Config возвращает конфигурацию, приближённую к Falcon 9 Block 5.
 func Falcon9Config() Config {
 	return Config{
-		Name: "Falcon 9 Block 5",
+		Manual: DefaultManualSettings(),
+		Name:   "Falcon 9 Block 5",
 
 		FirstStage: StageConfig{
 			Name:          "Stage 1 (9 × Merlin 1D)",
@@ -482,7 +490,8 @@ func ThrustAtAltitude(stage StageConfig, ambientPressure float64) float64 {
 // нерастраченным.
 func StarshipConfig() Config {
 	return Config{
-		Name: "Starship / Super Heavy",
+		Manual: DefaultManualSettings(),
+		Name:   "Starship / Super Heavy",
 
 		FirstStage: StageConfig{
 			Name:    "Super Heavy (33 × Raptor 3)",
@@ -562,15 +571,9 @@ func StarshipConfig() Config {
 			// тратить топливо без нужды траектории.
 			// Резерв на возврат (остаток топлива к моменту горячего разделения):
 			// разворотный импульс, аэродинамический спуск и посадочный импульс.
-			// При заправке 3650 т ступень расходует на выведении ~3170 т и
-			// отделяется на скорости ~1620–1650 м/с с ~13 % остатка (~480 т):
-			// около 385–395 т уходит на переворот и разворотный импульс к башне,
-			// на пассивный участок ступень выходит с массой ~360–365 т, гасит
-			// основную скорость атмосферой и решётчатыми рулями, сжигает ~50–55 т
-			// в посадочном импульсе (13→5→3 центральных камеры) и приходит в
-			// руки Mechazilla с сухой массой 275 т и ~25–35 т гарантийного запаса
-			// в расходных баках (TWR трёх центральных камер на 40 % Pc < 1).
-			FuelReserve: 480000,
+			// Резерв при разделении на разворот, возврат и посадку.
+			// Остаток после бустбэка зависит от момента отсечки.
+			FuelReserve: 500000,
 
 			MixtureRatio:       3.6,
 			FuelTankPressure:   3.5e5,
@@ -643,20 +646,17 @@ func StarshipConfig() Config {
 		TargetOrbitAltitude: 400000,
 		TargetInclination:   30.0,
 
-		MECOVelocity:         2300,
-		MECOMinAltitude:      62000,
-		StageSeparationDelay: 2.0,
-		// Post-Max-Q valve command calibrated against Flight 15's ascent duration
-		// with the published V3 tank capacity and the simulated return reserve.
-		FirstStagePostMaxQThrottle: 0.58,
-
-		// Стартовая тяговооружённость около 1.45 против 1.38 у среднего
-		// носителя, но масса впятеро больше и разгон идёт положе: программу
-		// приходится растягивать почти вдвое.
-		PitchProgramStretch: 1.9,
+		MECOVelocity:    2300,
+		MECOMinAltitude: 62000,
+		// Calibrated to Flight 16 MECO time and altitude. These are
+		// simulator settings, not measured engine or autopilot parameters.
+		StageSeparationDelay: 4.0,
+		MaxAxialAcceleration: 2.85 * physics.G0,
+		AscentThrottle:       0.85,
+		PitchProgramStretch:  0.82,
 
 		// Плановый ориентир апогея дуги возврата для формирования вертикального канала бустбэка.
-		BoosterTargetApoapsis: 103000,
+		BoosterTargetApoapsis: 90000,
 
 		// Raptor: привод качания камер — около пятнадцати градусов от оси.
 		MaxGimbalDegrees: 15,

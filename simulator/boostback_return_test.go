@@ -91,11 +91,32 @@ func TestSeparationFlipRefreshesReturnForecast(t *testing.T) {
 	}
 }
 
+func TestBoostbackSlewPreservesCorrectionAzimuth(t *testing.T) {
+	const at = 165.0
+	pos := physics.Vec3{X: physics.EarthRadius + 80000}
+	b := newTestBooster(t, pos, physics.CorotatingVelocity(pos), at)
+	frame := physics.NewLocalFrame(pos)
+	nav := orbit.NavState{Position: pos, Frame: frame}
+	b.boostbackBurnStart = at - 15
+	b.boostbackReturnECEF = physics.ECIToECEF(frame.East, at)
+	b.boostbackPredictionAt, b.boostbackPredictionOK, b.boostbackPredictionTime = at, true, 180
+	b.slewPredictionAt, b.slewPredictionOK, b.slewPredictionImpact = at, true, 5000
+	for _, cross := range []float64{-2000, 2000} {
+		miss := frame.East.Scale(-20000).Add(frame.North.Scale(cross))
+		b.boostbackPredictionMiss = miss
+		got, ok := b.boostbackHorizontalVelocityToGain(nav)
+		want := miss.Scale(-0.25 / b.boostbackPredictionTime)
+		if !ok || got.Sub(want).Norm() > 1e-8 {
+			t.Fatalf("slew rotated lateral correction: got %v, want %v", got, want)
+		}
+	}
+}
+
 func TestBoostbackTrimKeepsSteeringLimitAfterApogeeCorrection(t *testing.T) {
 	const elapsed = 180.0
 	cfg := testBoosterConfig(t)
 	position := physics.ECEFToECI(physics.GeodeticToECEF(physics.Geodetic{
-		Latitude: cfg.LaunchLatitude, Longitude: cfg.LaunchLongitude + 0.4, Altitude: 97000,
+		Latitude: cfg.LaunchLatitude, Longitude: cfg.LaunchLongitude + 0.4, Altitude: cfg.BoosterTargetApoapsis - 6000,
 	}), elapsed)
 	frame := physics.NewLocalFrame(position)
 	velocity := physics.CorotatingVelocity(position).Add(frame.East.Scale(50)).Add(frame.Up.Scale(100))
@@ -146,8 +167,17 @@ func TestTowerRelativeVelocityUsesRotatingAxes(t *testing.T) {
 	point := physics.ECEFToECI(b.tower.TargetECEF(), elapsed)
 	ground := b.tower.along.Scale(wantAlong).Add(b.tower.across.Scale(wantAcross))
 	groundECI := physics.ECEFToECI(ground, elapsed)
-	offset := b.attitude.Orientation.Rotate(physics.Vec3{X: 1}).Unit().Scale(b.tower.LugHeight)
-	nav := orbit.NewNavState(point.Sub(offset), groundECI.Add(physics.CorotatingVelocity(point)),
+	// Move the entire rigid body with the Earth. The reference point is
+	// vertically below the COM and the lug is offset from the COM.
+	axis := b.attitude.Orientation.Rotate(physics.Vec3{X: 1}).Unit()
+	b.attitude.Omega = b.attitude.Orientation.Conjugate().Rotate(physics.EarthRotationVector)
+	arm := b.gimbalArm()
+	com := point.Sub(axis.Scale(b.tower.LugHeight - arm))
+	ref := com.Sub(com.Unit().Scale(arm))
+	// The upright datum follows the radial direction as the stage moves.
+	tangent := groundECI.Sub(ref.Unit().Scale(groundECI.Dot(ref.Unit())))
+	refVelocity := groundECI.Add(physics.CorotatingVelocity(ref)).Sub(tangent.Scale(arm / com.Norm()))
+	nav := orbit.NewNavState(ref, refVelocity,
 		physics.Vec3{}, 500000, 0, 0, elapsed, orbit.PhaseEntry)
 
 	_, _, along, across := b.towerRelativeState(nav)
@@ -336,5 +366,24 @@ func TestBoostback_EarthFixedTargetDoesNotDriftWithTime(t *testing.T) {
 	naiveDist, _, _ := b.landingMiss(posAtT0, dt) // намеренно НЕПРАВИЛЬНЫЙ elapsed
 	if math.Abs(naiveDist-dist0) < 100 {
 		t.Skip("вращение Земли за выбранный dt даёт слишком малый сдвиг, чтобы тест был показательным")
+	}
+}
+
+func TestBoostbackVerticalDemandUsesSharedHorizon(t *testing.T) {
+	const elapsed = 160.0
+	cfg := testBoosterConfig(t)
+	position := physics.Vec3{X: physics.EarthRadius + cfg.BoosterTargetApoapsis - 5000}
+	velocity := physics.Vec3{X: 500, Y: 400}
+	b := newTestBooster(t, position, velocity, elapsed)
+	b.setBoostbackEngineGroup(boosterBoostbackFull)
+	b.boostbackBurnStart = elapsed - 10
+	nav := orbit.NewNavState(position, velocity, physics.Vec3{}, 500000, 0, 0, elapsed, orbit.PhaseEntry)
+	dv := b.boostbackVerticalAccelCommand(nav) * throttleFilterTime
+	if dv >= 0 {
+		t.Fatal("expected radial braking")
+	}
+	corrected := physics.ElementsFromState(position, velocity.Add(nav.Frame.Up.Scale(dv)), elapsed)
+	if math.Abs(corrected.ApoapsisAltitude-cfg.BoosterTargetApoapsis) > 1 {
+		t.Fatalf("predicted apogee %.2f m, target %.2f", corrected.ApoapsisAltitude, cfg.BoosterTargetApoapsis)
 	}
 }

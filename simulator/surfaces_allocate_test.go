@@ -27,6 +27,20 @@ func testGridFinSet() (*SurfaceSet, physics.Vec3, float64, float64, float64) {
 	return surf, airBody, q, mach, comFromNose
 }
 
+// A lateral force at a forward fin and the same force at the engine plane
+// must yaw the booster in opposite directions. A shared sign error in the
+// allocator and the plant would still pass a torque tracking test.
+func TestGridFinAndEngineOppositeYaw(t *testing.T) {
+	const length = 72.3
+	surf, _, q, mach, com := testGridFinSet()
+	fin := surf.Surfaces[0] // hinge at +Z, panel normal at +Y
+	force, moment := fin.ForceAndTorque(0, physics.Vec3{X: -1000, Y: -30}, q, mach, com)
+	engineMoment := enginePosition(EngineActuator{}, length-com).Cross(force)
+	if force.Y <= 0 || moment.Z <= 0 || engineMoment.Z >= 0 {
+		t.Fatalf("side force %.2f N gave fin yaw %.2f and engine yaw %.2f N m", force.Y, moment.Z, engineMoment.Z)
+	}
+}
+
 func achievedTorque(surf *SurfaceSet, mcmd, airBody physics.Vec3, q, mach, comFromNose float64) physics.Vec3 {
 	surf.Allocate(mcmd, airBody, q, mach, comFromNose)
 	copy(surf.Deflection, surf.Command) // мгновенно для чтения достигнутого момента

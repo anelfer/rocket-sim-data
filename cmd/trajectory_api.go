@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -21,9 +22,8 @@ import (
 // уже произошло, и должна открываться в любой момент, а не только пока
 // вкладка была открыта с самого старта.
 //
-// Прогон стоит несколько секунд машинного времени, поэтому результат
-// запоминается: одно и то же зерно даёт одну и ту же запись (это проверено
-// тестом), значит считать её второй раз незачем.
+// Для воспроизведения нужны профиль, задание, настройки носителя,
+// сид погоды и длительность записи. Все они входят в ключ кэша.
 // -----------------------------------------------------------------------------
 
 // trajectoryCacheLimit — сколько записей держать в памяти.
@@ -34,9 +34,11 @@ import (
 const trajectoryCacheLimit = 16
 
 type trajectoryKey struct {
-	seed    int64
-	profile string
-	mission string
+	setup    vehicleSetup
+	duration float64
+	seed     int64
+	profile  string
+	mission  string
 }
 
 type trajectoryCacheEntry struct {
@@ -79,9 +81,13 @@ func trajectoryRunsHandler(w http.ResponseWriter, r *http.Request) {
 		missions = append(missions, map[string]string{"id": m.ID, "title": m.Title})
 	}
 
+	settings, mission := nextLaunch()
 	trajectoryMu.Lock()
 	cached := make([]map[string]any, 0, len(trajectoryCache))
 	for k := range trajectoryCache {
+		if k.duration != simulator.DefaultTrajectoryOptions().MaxDuration || k.setup != replaySettings(settings, k.profile).vehicleSetup {
+			continue
+		}
 		cached = append(cached, map[string]any{
 			"seed": k.seed, "profile": k.profile, "mission": k.mission,
 		})
@@ -96,8 +102,9 @@ func trajectoryRunsHandler(w http.ResponseWriter, r *http.Request) {
 		"missions": missions,
 		"cached":   cached,
 		"current": map[string]any{
-			"profile": currentProfile().ID,
-			"mission": currentMission().ID,
+			"profile":     settings.Profile,
+			"weatherSeed": settings.WeatherSeed,
+			"mission":     mission.ID,
 		},
 	})
 }
@@ -105,11 +112,8 @@ func trajectoryRunsHandler(w http.ResponseWriter, r *http.Request) {
 // trajectoryLiveHandler отдаёт траекторию ИДУЩЕГО прогона — того самого, за
 // которым оператор смотрит на пульте.
 //
-// Это не то же самое, что запись по зерну. Зерно задаёт ветер, разбросы и
-// шум приборов, но не действия оператора: стоило один раз тронуть тягу или
-// створки — и повтор по зерну разойдётся с тем, что было. Живая трасса
-// пишется по ходу полёта и содержит всё, что с прогоном на самом деле
-// происходило (см. simulator/trajectory_live.go).
+// Сид восстанавливает ветер и плотность атмосферы. Команды оператора
+// во время полёта учитываются только в записи текущего прогона.
 func trajectoryLiveHandler(w http.ResponseWriter, r *http.Request) {
 	sim, ok := requireSimulation(w)
 	if !ok {
@@ -117,17 +121,28 @@ func trajectoryLiveHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	run := sim.LiveTrajectory()
-	run.Profile = currentProfile().ID
-	run.Mission = currentMission().ID
+	run.Profile, run.Mission = sim.Config.ProfileID, sim.Config.MissionID
 
 	writeJSON(w, run)
+}
+
+// A different profile cannot inherit masses or engine settings from this one.
+func replaySettings(current launchSettings, id string) launchSettings {
+	if current.Profile == id {
+		return current
+	}
+	p, _ := vehicle.ProfileByID(id)
+	return nominalLaunch(p)
 }
 
 // trajectoryHandler считает (или достаёт из памяти) запись одного прогона.
 func trajectoryHandler(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-
+	settings, selectedMission := nextLaunch()
 	seed := int64(1)
+	if settings.WeatherSeed != nil {
+		seed = *settings.WeatherSeed
+	}
 	if v := q.Get("seed"); v != "" {
 		parsed, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
@@ -139,7 +154,7 @@ func trajectoryHandler(w http.ResponseWriter, r *http.Request) {
 
 	profileID := q.Get("profile")
 	if profileID == "" {
-		profileID = currentProfile().ID
+		profileID = settings.Profile
 	}
 	profile, ok := vehicle.ProfileByID(profileID)
 	if !ok {
@@ -149,7 +164,7 @@ func trajectoryHandler(w http.ResponseWriter, r *http.Request) {
 
 	missionID := q.Get("mission")
 	if missionID == "" {
-		missionID = currentMission().ID
+		missionID = selectedMission.ID
 	}
 	mission, ok := vehicle.MissionByID(missionID)
 	if !ok {
@@ -157,7 +172,18 @@ func trajectoryHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	key := trajectoryKey{seed: seed, profile: profile.ID, mission: mission.ID}
+	opt := simulator.DefaultTrajectoryOptions()
+	if v := q.Get("duration"); v != "" {
+		d, err := strconv.ParseFloat(v, 64)
+		if err != nil || math.IsNaN(d) || d <= 0 || d > 6000 {
+			http.Error(w, "duration: ожидается число секунд от 0 до 6000", http.StatusBadRequest)
+			return
+		}
+		opt.MaxDuration = d
+	}
+
+	settings = replaySettings(settings, profile.ID)
+	key := trajectoryKey{setup: settings.vehicleSetup, duration: opt.MaxDuration, seed: seed, profile: profile.ID, mission: mission.ID}
 
 	if run := trajectoryFromCache(key); run != nil {
 		writeJSON(w, run)
@@ -174,17 +200,7 @@ func trajectoryHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	opt := simulator.DefaultTrajectoryOptions()
-	if v := q.Get("duration"); v != "" {
-		d, err := strconv.ParseFloat(v, 64)
-		if err != nil || d <= 0 || d > 6000 {
-			http.Error(w, "duration: ожидается число секунд от 0 до 6000", http.StatusBadRequest)
-			return
-		}
-		opt.MaxDuration = d
-	}
-
-	run := simulator.RecordTrajectory(mission.Apply(profile.Config()), seed, opt)
+	run := simulator.RecordTrajectory(settings.config(mission), seed, opt)
 	run.Profile = profile.ID
 	run.Mission = mission.ID
 

@@ -723,6 +723,51 @@ table.data tr.clickable { cursor: pointer; }
 }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
+/* ------------------------ Условия следующего пуска ----------------------- */
+
+#btn-launch-settings { border-color: var(--manual); color: #a9d8fa; }
+#launch-settings {
+  color-scheme: dark;
+  width: min(760px, 96vw);
+  max-width: none; max-height: none;
+  padding: 0;
+  background: var(--bg-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 8px;
+}
+#launch-settings::backdrop { background: rgba(0,0,0,.65); }
+#launch-form { display: flex; flex-direction: column; max-height: 92vh; }
+#launch-form header, #launch-form footer { padding: 14px 18px; }
+#launch-form header { border-bottom: 1px solid var(--line); }
+#launch-form footer { border-top: 1px solid var(--line); }
+#launch-form h2 { font-size: 15px; margin: 0; }
+#launch-form p { color: var(--text-dim); font-size: 12px; margin: 5px 0 0; }
+#launch-form .scroll { padding: 14px 18px; }
+#launch-form fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+#launch-form fieldset + fieldset { margin-top: 17px; }
+#launch-form legend { padding: 0; color: #a9d8fa; font-weight: 600; }
+#launch-form .toggle { margin-top: 10px; }
+#launch-form .modal-actions { flex-wrap: wrap; }
+#launch-defaults { margin-right: auto; }
+#launch-error:not(:empty) { color: #f0a19e; margin-bottom: 10px; }
+.launch-weather, .launch-grid { margin-top: 8px; font-size: 12px; }
+.launch-weather { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.launch-weather input { width: 188px; }
+.launch-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px 24px;
+}
+.launch-grid label {
+  display: grid; grid-template-columns: 1fr 88px 12px;
+  align-items: center; gap: 6px;
+}
+.launch-grid input { width: 100%; text-align: right; }
+.launch-grid small { display: block; color: var(--text-dim); font-size: 11px; }
+#launch-form input:invalid { border-color: var(--critical); }
+@media (max-width: 710px) {
+  .launch-grid { grid-template-columns: 1fr; }
+  #launch-form header, #launch-form footer, #launch-form .scroll { padding: 12px; }
+}
+
 /* -------------------------------- Toasts -------------------------------- */
 
 /* Всплывающие сообщения не перехватывают нажатия.

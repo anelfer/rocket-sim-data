@@ -172,6 +172,12 @@ func build(s Setup, m mode) (*socp.Problem, scales, weights, []float64) {
 	for i := 0; i < glideCount; i++ {
 		cone.SOC = append(cone.SOC, 3) // посадочный конус
 	}
+	slew := s.SlewRate > 0 && len(s.SlewReference) >= n+1
+	if slew {
+		for k := 1; k <= n; k++ {
+			cone.SOC = append(cone.SOC, 4)
+		}
+	}
 	if m != modeExactFuel {
 		cone.SOC = append(cone.SOC, 3) // промах: цель или ограничение
 	}
@@ -288,6 +294,35 @@ func build(s Setup, m mode) (*socp.Problem, scales, weights, []float64) {
 			h[base+2] = d.Y
 		}
 		off += 3 * glideCount
+	}
+
+	// Linearize u/|u| around the previous solve. The transverse projector
+	// removes throttle changes, including deliberate engine shutdowns.
+	// Bound the chord between adjacent directions by the swept angle.
+	if slew {
+		for k := 1; k <= n; k++ {
+			h[off] = 2 * math.Sin(math.Min(s.SlewRate*s.Step, math.Pi)/2)
+			for j, sign := range []float64{-1, 1} {
+				i := k - 1 + j
+				ref := s.SlewReference[i]
+				if ref.Norm() < 1e-8 {
+					continue
+				}
+				d := ref.Unit()
+				for a := 0; a < 3; a++ {
+					row := off + 1 + a
+					h[row] += sign * component(d, a)
+					for b := 0; b < 3; b++ {
+						p := -component(d, a) * component(d, b)
+						if a == b {
+							p++
+						}
+						gb.Add(row, lay.accel(i, b), -sign*p*sc.accel/ref.Norm())
+					}
+				}
+			}
+			off += 4
+		}
 	}
 
 	// Промах: либо целевая переменная (minMiss), либо ограничение сверху.

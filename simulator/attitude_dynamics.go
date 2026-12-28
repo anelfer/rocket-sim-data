@@ -184,7 +184,8 @@ type VehicleAttitude struct {
 	// engineForceTorque, не линеаризацию solver'а) сила от камер, связанные
 	// оси, Н — источник направления тяги (ThrustDirection) при активном
 	// per-engine режиме, вместо агрегатного GimbalPitch/GimbalYaw.
-	EngineForce physics.Vec3
+	EngineForce     physics.Vec3
+	engineThrustSum float64 // Сумма модулей тяг тех же камер до сложения векторов, Н.
 
 	// UsingEngineTVC сообщает, что на этом такте применялась per-engine
 	// модель (in.Engines был непуст), а не агрегатная — ThrustDirection и
@@ -399,6 +400,10 @@ type AttitudeInput struct {
 	// не создаёт и не должен: там закон не включается.
 	AggressiveSlew bool
 
+	// IndependentRoll decouples aiming the longitudinal axis from the
+	// rotation about that axis needed to align the two catch lugs.
+	IndependentRoll bool
+
 	// DesiredLateralForce — желаемая боковая сила от РУЛЕЙ (не от тяги),
 	// местные оси East/North/Up, Н. Ставит только бустер, и только на двух
 	// фазах возврата: посадочном импульсе (см. booster.go,
@@ -440,6 +445,8 @@ func (a *VehicleAttitude) Init(target physics.Attitude, frame physics.LocalFrame
 	a.Orientation = physics.QuaternionFromBasis(body.Forward, body.Right, body.Down)
 	a.Omega = physics.Vec3{}
 	a.GimbalPitch, a.GimbalYaw, a.GimbalRoll = 0, 0, 0
+	a.EngineForce, a.engineThrustSum = physics.Vec3{}, 0
+	a.UsingEngineTVC = false
 	a.filteredResidual = physics.Vec3{}
 	a.initialised = true
 }
@@ -530,7 +537,12 @@ func (a *VehicleAttitude) integrate(dt float64, in AttitudeInput) {
 	// Ошибка ориентации вычисляется как поворот от текущего положения
 	// к потребному. Малые углы этого поворота и есть рассогласование
 	// по тангажу, рысканию и крену.
-	errPitch, errYaw, errRoll := a.attitudeError(in.Target, in.TargetOrientation, in.Frame)
+	var errPitch, errYaw, errRoll float64
+	if in.IndependentRoll {
+		errPitch, errYaw, errRoll = a.pointingError(in.TargetOrientation)
+	} else {
+		errPitch, errYaw, errRoll = a.attitudeError(in.Target, in.TargetOrientation, in.Frame)
+	}
 	a.AttitudeError = physics.Vec3{X: errRoll, Y: errPitch, Z: errYaw}
 	a.Target = in.Target
 
@@ -634,12 +646,13 @@ func (a *VehicleAttitude) integrate(dt float64, in AttitudeInput) {
 
 	side := in.Thrust * in.GimbalArm
 	rollSide := in.Thrust * in.EngineRingRadius
-	_ = rollSide
 
-	a.CommandPitch = gimbalFor(wantPitch, side)
-	a.CommandYaw = gimbalFor(wantYaw, side)
+	a.CommandPitch, a.CommandYaw = 0, 0
+	if moment := math.Hypot(wantPitch, wantYaw); moment > 0 {
+		scale := gimbalFor(moment, side) / moment
+		a.CommandPitch, a.CommandYaw = wantPitch*scale, wantYaw*scale
+	}
 	a.CommandRoll = gimbalFor(wantRoll, rollSide)
-	_ = rollSide
 
 	// --- 3. Привод ------------------------------------------------------------
 	//
@@ -649,15 +662,13 @@ func (a *VehicleAttitude) integrate(dt float64, in AttitudeInput) {
 	// Заклинивший привод команды не отрабатывает и остаётся где стоял.
 	if !ov.Frozen {
 		step := cfg.GimbalRate * dt
-		a.GimbalPitch = approachClamped(a.GimbalPitch, a.CommandPitch, step, cfg.MaxGimbal)
-		a.GimbalYaw = approachClamped(a.GimbalYaw, a.CommandYaw, step, cfg.MaxGimbal)
+		current := EngineGimbalState{Pitch: a.GimbalPitch, Yaw: a.GimbalYaw}
+		command := EngineGimbalState{Pitch: a.CommandPitch + ov.GimbalBias.Or(0), Yaw: a.CommandYaw}
+		next := current.approach(command.limited(cfg.MaxGimbal), step)
+		a.GimbalPitch, a.GimbalYaw = next.Pitch, next.Yaw
 		a.GimbalRoll = approachClamped(a.GimbalRoll, a.CommandRoll, step,
 			cfg.MaxGimbal*cfg.RollAuthority)
 	}
-
-	// Постоянное смещение привода: механическая неисправность, из-за которой
-	// камеры стоят под углом независимо от команды.
-	bias := ov.GimbalBias.Or(0)
 
 	required := math.Hypot(a.CommandPitch, a.CommandYaw)
 	a.Authority = required / math.Max(cfg.MaxGimbal, 1e-9)
@@ -690,11 +701,11 @@ func (a *VehicleAttitude) integrate(dt float64, in AttitudeInput) {
 	// (engine_tvc.go) — единственный источник и поступательной силы, и
 	// вращающего момента, без отдельного "управляющего момента камеры".
 	a.UsingEngineTVC = len(in.Engines) > 0
+	a.EngineForce, a.engineThrustSum = physics.Vec3{}, 0
 	switch {
 	case ov.Dead:
 		// Обесточенный рулевой тракт: моменту взяться неоткуда.
 		a.ControlTorque = physics.Vec3{}
-		a.EngineForce = physics.Vec3{}
 		a.UsingRCS = false
 
 	case in.Controllable && in.Thrust > 0 && len(in.Engines) > 0:
@@ -755,8 +766,7 @@ func (a *VehicleAttitude) integrate(dt float64, in AttitudeInput) {
 				desiredForce, desiredTorque, forceScale, torqueScale, cfg.MaxGimbal)
 			step := cfg.GimbalRate * dt
 			for i := range a.EngineGimbal {
-				a.EngineGimbal[i].Pitch = approachClamped(a.EngineGimbal[i].Pitch, commanded[i].Pitch, step, cfg.MaxGimbal)
-				a.EngineGimbal[i].Yaw = approachClamped(a.EngineGimbal[i].Yaw, commanded[i].Yaw, step, cfg.MaxGimbal)
+				a.EngineGimbal[i] = a.EngineGimbal[i].approach(commanded[i], step)
 			}
 		}
 
@@ -764,6 +774,7 @@ func (a *VehicleAttitude) integrate(dt float64, in AttitudeInput) {
 		// не линеаризация solver'а: то же самое, что попадёт в интегратор.
 		achievedForce, achievedTorque := engineForceTorque(in.Engines, a.EngineGimbal, in.GimbalArm)
 		a.EngineForce = achievedForce
+		a.engineThrustSum = in.Thrust
 		a.ControlTorque = achievedTorque
 		a.UsingRCS = false
 
@@ -771,10 +782,11 @@ func (a *VehicleAttitude) integrate(dt float64, in AttitudeInput) {
 		// Агрегатная модель — ступени без индивидуальной карты камер
 		// (корабль; для бустера in.Engines всегда непуст при работающих
 		// двигателях, см. booster.go/updateAttitude).
+		dir := engineDirectionBody(a.GimbalPitch, a.GimbalYaw)
 		a.ControlTorque = physics.Vec3{
 			X: in.Thrust * math.Sin(a.GimbalRoll) * in.EngineRingRadius,
-			Y: side * math.Sin(a.GimbalPitch+bias),
-			Z: side * math.Sin(a.GimbalYaw),
+			Y: side * dir.Z,
+			Z: -side * dir.Y,
 		}
 		a.UsingRCS = false
 
@@ -1149,6 +1161,26 @@ func (a *VehicleAttitude) controlOmega() physics.Vec3 {
 	return a.Omega
 }
 
+// pointingError splits q into a shortest swing of body +X and a twist
+// about +X. The Y,Z components of log(q) mix both rotations when roll
+// is large and can steer the thrust axis away from the requested line.
+func (a *VehicleAttitude) pointingError(target physics.Quaternion) (pitch, yaw, roll float64) {
+	current := a.controlOrientation()
+	q := current.Conjugate().Multiply(target).Normalized()
+	twist := math.Hypot(q.W, q.X)
+	if twist < 1e-9 {
+		// Antiparallel forward axes leave the roll reference undefined.
+		return math.Pi * q.Y, math.Pi * q.Z, 0
+	}
+	roll = math.Remainder(2*math.Atan2(q.X, q.W), 2*math.Pi)
+	if s := math.Hypot(q.Y, q.Z); s > 1e-12 {
+		scale := 2 * math.Atan2(s, twist) / (s * twist)
+		pitch = (q.Y*q.W - q.Z*q.X) * scale
+		yaw = (q.Z*q.W + q.Y*q.X) * scale
+	}
+	return pitch, yaw, roll
+}
+
 func (a *VehicleAttitude) attitudeError(target physics.Attitude,
 	orientation physics.Quaternion, frame physics.LocalFrame) (pitch, yaw, roll float64) {
 
@@ -1219,19 +1251,12 @@ func (a *VehicleAttitude) localThrustDirection() physics.Vec3 {
 		return physics.Vec3{X: 1}
 	}
 
-	cp, sp := math.Cos(a.GimbalPitch), math.Sin(a.GimbalPitch)
-	cy, sy := math.Cos(a.GimbalYaw), math.Sin(a.GimbalYaw)
-
 	// Знаки согласованы с управляющим моментом. Нос поднимается тогда, когда
 	// тяга отклонена ВНИЗ: сила приложена в хвосте, позади центра масс, и
 	// толкает хвост вниз, а нос вверх. Разворот вправо, наоборот, требует
 	// отклонения тяги влево. Прежде продольная сила уводилась в другую
 	// сторону, чем создающая момент, и боковая перегрузка получалась обратной.
-	dir := physics.Vec3{X: cp * cy, Y: -sy, Z: sp}
-	if n := dir.Norm(); n > 1e-9 {
-		return dir.Scale(1 / n)
-	}
-	return physics.Vec3{X: 1}
+	return engineDirectionBody(a.GimbalPitch, a.GimbalYaw)
 }
 
 // thrustDirectionFrom rotates localThrustDirection() into inertial axes
@@ -1266,9 +1291,22 @@ func (a *VehicleAttitude) SensedThrustDirection() physics.Vec3 {
 	return a.thrustDirectionFrom(a.controlOrientation())
 }
 
+// ResultantThrust учитывает взаимную компенсацию сил разнонаправленных камер.
+// При общем отклонении модуль тяги сохраняется. Проекцию на оси даёт
+// ThrustDirection, а расход топлива определяется исходной суммой тяг.
+func (a *VehicleAttitude) ResultantThrust(totalThrust float64) float64 {
+	if !a.UsingEngineTVC || a.engineThrustSum <= 0 {
+		return totalThrust
+	}
+	return totalThrust * math.Min(1, a.EngineForce.Norm()/a.engineThrustSum)
+}
+
 // GimbalLossFactor возвращает долю тяги, остающуюся вдоль продольной оси.
 func (a *VehicleAttitude) GimbalLossFactor() float64 {
-	return math.Cos(a.GimbalPitch) * math.Cos(a.GimbalYaw)
+	if a.UsingEngineTVC && a.engineThrustSum > 0 {
+		return a.EngineForce.X / a.engineThrustSum
+	}
+	return a.localThrustDirection().X
 }
 
 // AttitudeIn возвращает углы ориентации в местном базисе.
@@ -1471,9 +1509,7 @@ func (s *Simulation) updateAttitude(dt float64, target physics.Attitude,
 	// полей конфигурации почти не потребовалось (см. physics.CompositeInertia).
 	ownDryMass := cfg.FirstStage.DryMass
 	stageCfg := cfg.FirstStage
-	if s.stage == 1 {
-		ownDryMass += s.dispersion.DryMassDelta // тот же разброс, что в StructureMass
-	} else {
+	if s.stage != 1 {
 		ownDryMass = cfg.SecondStage.DryMass
 		stageCfg = cfg.SecondStage
 	}
@@ -1623,10 +1659,11 @@ func (a *VehicleAttitude) integrateNoControl(dt float64, in AttitudeInput) {
 	a.Inertia = stageInertia(in)
 	a.CenterOfMassUsed = in.CenterOfMass
 	side := in.Thrust * in.GimbalArm
+	dir := engineDirectionBody(a.GimbalPitch, a.GimbalYaw)
 	a.ControlTorque = physics.Vec3{
 		X: in.Thrust * math.Sin(a.GimbalRoll) * in.EngineRingRadius,
-		Y: side * math.Sin(a.GimbalPitch),
-		Z: side * math.Sin(a.GimbalYaw),
+		Y: side * dir.Z,
+		Z: -side * dir.Y,
 	}
 	alpha := a.Inertia.AngularAcceleration(a.Omega, a.ControlTorque)
 	a.Omega = a.Omega.Add(alpha.Scale(dt))

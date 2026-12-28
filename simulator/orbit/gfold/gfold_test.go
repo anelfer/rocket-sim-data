@@ -271,3 +271,29 @@ func TestSolve_MassProfileMatchesThrust(t *testing.T) {
 		t.Fatalf("масса в конце %.0f кг, проинтегрированная %.0f кг", traj.Mass[traj.Nodes], mass)
 	}
 }
+
+func TestDirectionSlewAllowsThrottleChanges(t *testing.T) {
+	s := superHeavyLanding(physics.Vec3{Z: 2000}, physics.Vec3{Z: -100}, 60)
+	base := Plan(s, DefaultPlanOptions(6, 60))
+	if base.Status != StatusOptimal {
+		t.Fatalf("baseline %v", base.Status)
+	}
+	s.Nodes = base.Nodes
+	s.SlewRate = 0.001
+	s.SlewReference = make([]physics.Vec3, s.Nodes+1)
+	for i := range s.SlewReference {
+		s.SlewReference[i].Z = 10 + float64(i%2)*5
+	}
+	traj := Solve(s)
+	if traj.Status != StatusOptimal || traj.Miss > 1 {
+		t.Fatalf("vertical solution %v, miss %g", traj.Status, traj.Miss)
+	}
+	// An alternating horizontal reference requires an impossible reversal
+	// of the x component in every interval under the linearized bound.
+	for i := range s.SlewReference {
+		s.SlewReference[i] = physics.Vec3{X: 10 - 20*float64(i%2)}
+	}
+	if got := Solve(s); got.Status == StatusOptimal {
+		t.Fatal("direction slew constraint ignored")
+	}
+}

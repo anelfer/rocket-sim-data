@@ -141,3 +141,19 @@ func TestEulerAnglesUndefinedNearVertical(t *testing.T) {
 		}
 	}
 }
+
+// A roll correction for the tower must not rotate the steering command.
+func TestLandingPointingIndependentOfRoll(t *testing.T) {
+	current := physics.QuaternionFromAxisAngle(physics.Vec3{Z: 1}, 0.52)
+	a := VehicleAttitude{Orientation: physics.Quaternion{W: 1}, SensedOrientation: current}
+	axis := physics.Vec3{Y: 0.6, Z: -0.8}
+	for _, swing := range []float64{0, 0.2, 1.3, math.Pi - 1e-5} {
+		for _, twist := range []float64{0, 0.2, -2.8, math.Pi - 0.01, 4.0} {
+			target := current.Multiply(physics.QuaternionFromAxisAngle(axis, swing)).Multiply(physics.QuaternionFromAxisAngle(physics.Vec3{X: 1}, twist))
+			p, y, r := a.pointingError(target)
+			if math.Hypot(p-axis.Y*swing, y-axis.Z*swing) > 1e-8 || math.Abs(math.Remainder(r-twist, 2*math.Pi)) > 1e-8 {
+				t.Fatalf("swing %.4f, twist %.4f produced %.6f %.6f %.6f", swing, twist, p, y, r)
+			}
+		}
+	}
+}

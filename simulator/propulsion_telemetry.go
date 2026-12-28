@@ -2,6 +2,7 @@ package simulator
 
 import (
 	"math"
+	"math/rand"
 	"strconv"
 
 	"rocketTelemetrySim/metrics"
@@ -59,16 +60,32 @@ type PropulsionTelemetry struct {
 // buildPropulsionTelemetry собирает снимок. Вызывается под удержанным mu.
 func (s *Simulation) buildPropulsionTelemetry() PropulsionTelemetry {
 	dt := s.Time.TickInterval.Seconds() * math.Max(s.Time.Scale, 0.01)
-	return propulsionTelemetry(s.propulsion, dt, s.prevAxialAccel)
+	return propulsionTelemetry(s.propulsion, dt, s.prevAxialAccel, nil)
+}
+
+// До разделения двигатели первой ступени уже есть в основном снимке.
+// После него датчики продвигаются только на прошедшее модельное время,
+// в том числе при пошаговом выполнении на паузе.
+func (s *Simulation) updateBoosterReadingsLocked(main PropulsionTelemetry) {
+	b := s.detachedBooster()
+	if b == nil {
+		s.boosterReadings, s.boosterReadAt = main, s.elapsed
+		return
+	}
+	at := b.reportElapsed(s.elapsed)
+	if dt := at - s.boosterReadAt; dt > 0 {
+		s.boosterReadings = propulsionTelemetry(b.propulsion, dt, b.prevAxialAccel, s.boosterReadRNG)
+		s.boosterReadAt = at
+	}
 }
 
 // propulsionTelemetry собирает снимок произвольной двигательной установки —
 // общий код для основной ступени (buildPropulsionTelemetry) и бустера
-// (BoosterControlSample, control_bridge.go): тип один и тот же
+// (updateBoosterReadingsLocked): тип один и тот же
 // (PropulsionSystem), различается только то, чья это установка и какое
 // осевое ускорение у неё было на прошлом шаге (гидростатический напор
 // в баках считается по нему, см. комментарий у OutletPressure ниже).
-func propulsionTelemetry(sys *PropulsionSystem, dt, axialAccel float64) PropulsionTelemetry {
+func propulsionTelemetry(sys *PropulsionSystem, dt, axialAccel float64, panelRNG *rand.Rand) PropulsionTelemetry {
 	if sys == nil {
 		return PropulsionTelemetry{}
 	}
@@ -97,7 +114,11 @@ func propulsionTelemetry(sys *PropulsionSystem, dt, axialAccel float64) Propulsi
 
 	t.Engines = make([]propulsion.EngineTelemetry, 0, len(sys.Engines))
 	for _, e := range sys.Engines {
-		t.Engines = append(t.Engines, e.Telemetry(dt, e.Detailed))
+		if panelRNG == nil {
+			t.Engines = append(t.Engines, e.Telemetry(dt, e.Detailed))
+		} else {
+			t.Engines = append(t.Engines, e.PanelTelemetry(dt, panelRNG))
+		}
 	}
 	if e := sys.PrimaryEngine(); e != nil {
 		for i := range t.Engines {

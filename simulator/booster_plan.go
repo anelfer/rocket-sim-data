@@ -119,10 +119,7 @@ type landingPlan struct {
 	// корпус, и поперечная составляющая промаха оставалась неуправляемой.
 	MissEast, MissNorth float64
 
-	// MissTime — время до падения по ТОМУ ЖЕ прогнозу, что дал промах, с.
-	// Им и только им промах пересчитывается в потребное поперечное
-	// ускорение (coastOffsetDemand): взять сюда другую оценку времени
-	// значит просить не то ускорение, а ошибка входит в квадрате.
+	// MissTime — время до точки, для которой вычислен PredictedMiss, с.
 	MissTime float64
 
 	// ApproachLead is the upstream bias of the open-loop impact aim point.
@@ -134,11 +131,19 @@ type landingPlan struct {
 	Reason   landingAbortReason
 
 	terminalFailures int
+	// A predicted overflight needs persistence. An actual crossing does not.
+	overflightSince float64
+	noRecross       bool
 }
 
 // updateLandingPlan пересчитывает план возврата.
 func (b *Booster) updateLandingPlan(nav orbit.NavState) {
 	if b.phase != BoosterCoast && !b.landingPoweredPhase() {
+		return
+	}
+	// The planning cadence is too slow for a clearance interlock.
+	b.monitorReturnCorridor(nav)
+	if b.phase == BoosterCatchMissed {
 		return
 	}
 	if b.plan.Valid && b.elapsed-b.plan.UpdatedAt < landingPlanInterval {
@@ -252,19 +257,8 @@ func (b *Booster) poweredApproachLead(p landingPrediction) float64 {
 // точки прицеливания: составляющие на восток и север в местных осях текущей
 // позиции и его длина, м.
 //
-// Прогноз строится ЧИСТЫМ tail-first, а не по командной ориентации. Это и
-// значит «разомкнутый промах»: куда ступень придёт, если с этого момента
-// боковой коррекции больше не делать. Иначе получается петля — команда
-// отклонения считается по промаху (coastOffsetDemand), а промах считается по
-// команде отклонения, и регулятор двигает собственную прогнозируемую цель:
-// стоит ему довернуть корпус, как прогноз послушно показывает, что промах
-// уже исправлен, и доворот снимается, хотя в действительности не исправлено
-// ничего.
-//
-// Торможение от этого почти не меняется: на рабочих 5…15° от tail-first
-// сопротивление отличается от чистого торца меньше чем на десятую долю (см.
-// TestBodyAeroSmallOffsetIsNotABrake) — отклонение здесь орган БОКОВОГО
-// управления, а не тормоз.
+// Прогноз предполагает полёт двигателями вперёд без дополнительного
+// наклона. Так можно оценить промах независимо от текущей команды рулей.
 func (b *Booster) planMissVector(nav orbit.NavState) (east, north, miss, flightTime float64) {
 	if nav.Altitude > boostbackHandoverAltitude {
 		if zem, ft, ok := b.boostbackHandoverForecast(nav, b.elapsed, b.ignitionAlignDelay(nav)); ok {
@@ -407,34 +401,12 @@ func (b *Booster) decideLandingPlan(nav orbit.NavState, p landingPrediction, rea
 	}
 }
 
-// planNearIgnition — подошла ли ступень к розжигу настолько, что дальше
-// улучшать нечего и решение пора принимать.
-//
-// Горизонт — по ВРЕМЕНИ до розжига, а не по высоте: время и есть та
-// величина, которой не хватает на увод. landingPlanCommitHorizon —
-// характерное время манёвра увода: развернуться, набрать боковую скорость
-// и разойтись с площадкой.
-func (b *Booster) planNearIgnition(nav orbit.NavState) bool {
-	vz, _ := descentComponents(nav)
-	if vz <= 0 {
-		return false
-	}
-	return (nav.Altitude-b.plan.IgnitionAltitude)/vz <= landingPlanCommitHorizon
-}
-
-// landingPlanCommitHorizon — за сколько секунд до розжига решение о курсе
-// на башню или уводе обязано быть принято, с.
-const landingPlanCommitHorizon = 45.0
-
 // planAbortReason — потеряна ли достижимость.
 func (b *Booster) planAbortReason(nav orbit.NavState, p landingPrediction, reachable bool) landingAbortReason {
 	// Камеры: терминальную группу собрать нечем.
 	terminal := b.terminalLandingEngineCount()
 
-	// Пауза удержания высоты — не потеря камер: они погашены по команде
-	// (updateHoverPulse) и зажгутся снова, как только ступень просядет.
-	// Та же оговорка, что и в landingAbortReason, и по той же причине.
-	if b.landingPoweredPhase() && !b.hoverPaused {
+	if b.landingPoweredPhase() {
 		if live := b.propulsion.Commissioned - b.propulsion.EnginesOut; live < terminal {
 			return landingAbortEngines
 		}

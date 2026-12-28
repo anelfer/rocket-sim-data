@@ -169,6 +169,7 @@ type GNCConfig struct {
 	// наведение сразу сто процентов — раздавать после отказа было бы нечего,
 	// компенсация упиралась бы в тот же потолок, что и штатная работа.
 	NominalThrottle float64
+	AscentThrottle  float64
 
 	// PitchProgramStretch — растяжение программы тангажа по высоте.
 	//
@@ -746,7 +747,11 @@ func (g *GNCSystem) computeThrottle(nav NavState, dt float64) float64 {
 	// регуляторе (см. NewGNCSystem): PhaseSecondStage посчитан без
 	// оглядки на предел, и без общего отсечения именно эта ветка
 	// проскакивала бы выше него.
-	return physics.Clamp(throttle, 0, nominalThrottleOr1(cfg))
+	limit := nominalThrottleOr1(cfg)
+	if nav.Phase == PhaseFirstStage && cfg.AscentThrottle > 0 {
+		limit = math.Min(limit, cfg.AscentThrottle)
+	}
+	return physics.Clamp(throttle, 0, limit)
 }
 
 // nominalThrottleOr1 возвращает потолок штатного газа, приводя

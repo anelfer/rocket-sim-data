@@ -23,7 +23,11 @@ func (s *Simulation) Board() *control.Board { return s.board }
 
 // BoosterBoard возвращает пульт воздействий бустера — nil, пока бустер
 // не создан (носитель без активного возврата или до отделения).
-func (s *Simulation) BoosterBoard() *control.Board { return s.boosterBoard }
+func (s *Simulation) BoosterBoard() *control.Board {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.boosterBoard
+}
 
 // ControlSample возвращает снимок наблюдаемых величин на текущий момент.
 //
@@ -250,20 +254,24 @@ func (s *Simulation) calibrateBoosterBoard() {
 // Nil-снимок, если бустера сейчас нет: относительные команды к нему в этот
 // момент адресовать уже некому.
 func (s *Simulation) BoosterControlSample() control.Sample {
-	if s.detachedBooster() == nil {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.boosterControlSampleLocked()
+}
+
+func (s *Simulation) boosterControlSampleLocked() control.Sample {
+	b := s.detachedBooster()
+	if b == nil {
 		return nil
 	}
-	b := s.booster
 
-	dt := s.Time.TickInterval.Seconds() * math.Max(s.Time.Scale, 0.01)
-	sample := propulsionControlSample(propulsionTelemetry(b.propulsion, dt, b.prevAxialAccel))
-
+	sample := propulsionControlSample(s.boosterReadings)
 	sample["vehicle.altitude"] = b.state.Altitude() / 1000
 	sample["vehicle.velocity"] = b.state.Velocity.Norm()
 	mass := b.dryMass() + b.state.FuelMass
 	sample["vehicle.mass"] = mass / 1000
 	if mass > 0 {
-		sample["vehicle.acceleration"] = b.propulsion.TotalThrust / (mass * physics.G0)
+		sample["vehicle.acceleration"] = b.attitude.ResultantThrust(s.boosterReadings.TotalThrust) / (mass * physics.G0)
 	}
 
 	return finalizeSample(sample)

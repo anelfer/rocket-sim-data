@@ -1,7 +1,11 @@
 package simulator
 
 import (
+	"fmt"
+	"io"
+	"log"
 	"math"
+	"os"
 	"testing"
 
 	"rocketTelemetrySim/simulator/orbit"
@@ -94,4 +98,134 @@ func TestCapturePairDistinguishesShutdownFromEngineLoss(t *testing.T) {
 	check(landingAbortNone)
 	b.propulsion.EnginesOut = 1
 	check(landingAbortEngines)
+}
+
+func TestBoosterCatchAcrossMissionsAndSeeds(t *testing.T) {
+	checkBoosterSeeds(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+}
+
+// Replay the random sample from the previous comparison.
+func TestBoosterCatchAcrossMissionsAndRandomSeeds(t *testing.T) {
+	checkBoosterSeeds(t, []int64{896989432, 1147026353, 1467026297, 1441258931, 81715716, 1646768689, 1487242, 1866404494, 509433549, 13037638, 428547495, 1588228635, 317043887, 771801273, 5717164, 1857091319})
+}
+
+func checkBoosterSeeds(t *testing.T, seeds []int64) {
+	if testing.Short() {
+		t.Skip("multi-seed booster catch across missions")
+	}
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	p, _ := vehicle.ProfileByID("starship")
+	for _, missionID := range []string{"orbital", "transatmospheric"} {
+		m, ok := vehicle.MissionByID(missionID)
+		if !ok {
+			t.Fatalf("unknown mission %q", missionID)
+		}
+		for _, seed := range seeds {
+			missionID, seed := missionID, seed
+			t.Run(fmt.Sprintf("%s_seed_%d", missionID, seed), func(t *testing.T) {
+				t.Parallel()
+				sim := NewSimulationWithSeed(m.Apply(p.Config()), DefaultTimeConfig(), seed)
+				dt := sim.Time.Step
+				var b *Booster
+				var mecoAlt, sep, sepAlt, cutAlt, cutVz float64
+				var terminalPlans int
+				var ignAlt, ignXErr, apex, ignitionTime, cutoff, burn, apexTime, exitRate float64
+				var trace []string
+				lastTraceSec := -1
+				for step := 0; step < int(800/dt); step++ {
+					sim.step(dt)
+					if sim.mecoTime > 0 && mecoAlt == 0 {
+						mecoAlt = sim.state.Altitude()
+					}
+
+					b = sim.detachedBooster()
+					if b == nil {
+						continue
+					}
+					if sep == 0 {
+						sep = b.boostbackStartElapsed
+						sepAlt = b.state.Altitude()
+					}
+					if b.captureApproachActive() && b.gfoldCommandUsable() {
+						terminalPlans++
+					}
+					if b.state.Altitude() > apex {
+						apex = b.state.Altitude()
+						apexTime = b.elapsed
+					}
+					if cutoff == 0 && b.phase == BoosterCoast {
+						cutoff = b.elapsed
+						cutAlt = b.state.Altitude()
+						cutVz = b.state.RadialVelocity()
+						burn = cutoff - b.boostbackBurnStart
+						exitRate = b.attitude.Omega.Norm() * physics.RadToDeg
+					}
+					if ignAlt == 0 && b.phase == BoosterLandingBurn {
+						ignitionTime = b.elapsed
+						ignAlt = b.state.Altitude()
+						along, across, _ := b.tower.decompose(b.state.Position, b.elapsed)
+						targetX, targetY := b.tower.trackedTarget(b.towerArmAcross)
+						ignXErr = math.Hypot(along-targetX, across-targetY)
+					}
+					if sec := int(b.elapsed); sec != lastTraceSec && b.state.Altitude() < 2500 &&
+						(b.phase == BoosterCoast || b.landingPoweredPhase() || b.phase == BoosterCatchMissed) {
+						lastTraceSec = sec
+						along, across, _ := b.tower.decompose(b.state.Position, b.elapsed)
+						gECEF := physics.ECIToECEF(b.state.Velocity.Sub(physics.CorotatingVelocity(b.state.Position)), b.elapsed)
+						vAlong := gECEF.Dot(b.tower.along)
+						vAcross := gECEF.Dot(b.tower.across)
+						tAlong, tAcross := b.tower.trackedTarget(b.towerArmAcross)
+						src := "fallback"
+						if b.captureApproachActive() {
+							src = "capture"
+						} else if b.gfoldCommandUsable() {
+							src = "gfold"
+						}
+						bodyECEF := physics.ECIToECEF(b.attitude.Orientation.Rotate(physics.Vec3{X: 1}), b.elapsed)
+						cmdECEF := physics.ECIToECEF(b.landingCommandedDir, b.elapsed)
+						desECEF := physics.ECIToECEF(b.landingActuatorCommand, b.elapsed)
+						massNow := b.dryMass() + b.state.FuelMass
+						var finWorld physics.Vec3
+						if b.attitude.Surfaces != nil {
+							finWorld = physics.ECIToECEF(b.attitude.Orientation.Rotate(b.attitude.Surfaces.Force), b.elapsed)
+						}
+						trace = append(trace, fmt.Sprintf("T+%.1f %s src=%s(%s) eng=%d/%d h=%.1f al=%+.1f ac=%+.1f vz=%.1f val=%+.1f vac=%+.1f bodyAl=%+.1f° cmdAl=%+.1f° desAl=%+.2f finAl=%+.2f mLim=%v fuel=%.1ft",
+							b.elapsed, b.phase, src, b.gfold.lastFailureReason, b.propulsion.RunningEngines(), b.propulsion.Commissioned,
+							b.state.Altitude()-b.tower.CatchHeight, along-tAlong, across-tAcross,
+							-b.state.RadialVelocity(), vAlong, vAcross,
+							math.Asin(physics.Clamp(bodyECEF.Dot(b.tower.along), -1, 1))*physics.RadToDeg,
+							math.Asin(physics.Clamp(cmdECEF.Dot(b.tower.along), -1, 1))*physics.RadToDeg,
+							desECEF.Dot(b.tower.along)/math.Max(massNow, 1),
+							finWorld.Dot(b.tower.along)/math.Max(massNow, 1),
+							b.landingActuatorMarginLimited, b.state.FuelMass/1000))
+					}
+					if b.catch.Crossed || b.phase == BoosterDestroyed ||
+						b.phase == BoosterCaught || b.phase == BoosterSplashdown {
+						break
+					}
+				}
+				if b == nil {
+					t.Fatalf("%s seed=%d: booster never separated", missionID, seed)
+				}
+				t.Logf("EVENTS %s %d meco=%.2f mecoAlt=%.0f sep=%.2f sepAlt=%.0f full=%.2f cutAlt=%.0f cutVz=%.2f center=%t left=%t right=%t lugA=%.3f lugB=%.3f terminalTicks=%d returnMiss=%.1f abortAt=%.2f", missionID, seed, sim.mecoTime, mecoAlt, sep, sepAlt, b.boostbackBurnStart, cutAlt, cutVz, b.catch.CenterAccepted, b.catch.LugSupport[0], b.catch.LugSupport[1], b.lugContacts[0].at, b.lugContacts[1].at, terminalPlans, b.returnMiss, b.abortAt)
+				t.Logf("PROFILE %s %d apex=%.1f ignition=%.2f apexTime=%.2f cutoff=%.2f burn=%.2f exitRate=%.2f", missionID, seed, apex, ignitionTime, apexTime, cutoff, burn, exitRate)
+				targetAlong, targetAcross := b.tower.trackedTarget(b.catch.ArmAcross)
+				if b.phase != BoosterCaught || !b.catch.Success || b.catch.Impact || b.propulsion.RunningEngines() != 0 {
+					for _, line := range trace {
+						t.Log(line)
+					}
+					t.Fatalf("%s seed=%d: catch failed at T+%.2f (ignAlt=%.0f m, ignXErr=%.0f m, gfoldFail=%q, abort=%v, fuel=%.1f t): phase=%s, along=%.2f m, across=%.2f m, "+
+						"vertical=%.2f m/s, horizontal=%.2f m/s, tilt=%.2f deg, rate=%.2f deg/s",
+						missionID, seed, b.elapsed, ignAlt, ignXErr, b.gfold.lastFailureReason, b.abortReason, b.state.FuelMass/1000,
+						b.phase, b.catch.Along-targetAlong, b.catch.Across-targetAcross,
+						b.catch.Vertical, b.catch.Horizontal, b.catch.Tilt, b.catch.AngularRate)
+				}
+				t.Logf("%s seed=%d: caught at T+%.2f s (ignAlt=%.0f m, ignXErr=%.0f m, fuel=%.1f t, along=%+.2f m, across=%+.2f m, Vz=%.2f m/s, Vh=%.2f m/s, tilt=%.2f deg)",
+					missionID, seed, b.elapsed, ignAlt, ignXErr, b.state.FuelMass/1000, b.catch.Along-targetAlong, b.catch.Across-targetAcross,
+					b.catch.Vertical, b.catch.Horizontal, b.catch.Tilt)
+			})
+		}
+	}
 }

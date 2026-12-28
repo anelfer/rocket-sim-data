@@ -44,7 +44,7 @@ func initialVehicleAttitude(cfg vehicle.Config, position physics.Vec3) VehicleAt
 func newStagePropulsion(cfg vehicle.Config, stageIndex int, propellantMass, structureMass float64,
 	rng, sensorRng *rand.Rand, ambient float64) *PropulsionSystem {
 	stage := cfg.FirstStage
-	p := StageProps{StagePrefix: "S1", EngineCount: int(stage.EngineCount), EngineConfig: vehicle.FirstStageEngineConfig(cfg)}
+	p := StageProps{Manual: cfg.Manual, StagePrefix: "S1", EngineCount: int(stage.EngineCount), EngineConfig: vehicle.FirstStageEngineConfig(cfg)}
 	if stageIndex == 2 {
 		stage = cfg.SecondStage
 		p.StagePrefix = "S2"
@@ -62,10 +62,9 @@ func newStagePropulsion(cfg vehicle.Config, stageIndex int, propellantMass, stru
 
 func (s *Simulation) initVehicles() {
 	cfg := s.Config
-	// A separate stream avoids changing booster manufacturing dispersions simply
-	// because ship hardware is now initialized earlier.
-	shipRng := rand.New(rand.NewSource(int64(splitMix64(uint64(s.seed) ^ 0x53484950))))
-	shipSensorRng := rand.New(rand.NewSource(int64(splitMix64(uint64(s.seed) ^ 0x53454e53))))
+	// Keep ship hardware on its own repeatable streams.
+	shipRng := rand.New(rand.NewSource(int64(splitMix64(uint64(instrumentSeed) ^ 0x53484950))))
+	shipSensorRng := rand.New(rand.NewSource(int64(splitMix64(uint64(instrumentSeed) ^ 0x53454e53))))
 	body := &flightBody{
 		rcsPropellant: cfg.RCSPropellantMass,
 		state:         VehicleState{Position: s.state.Position, Velocity: s.state.Velocity},
@@ -87,7 +86,7 @@ func (s *Simulation) initVehicles() {
 	}
 	s.ship = &Ship{flightBody: body}
 	if cfg.BoosterReturn {
-		s.booster = newBoosterForBody(cfg, s.firstStage, 0, s.rng, s.seed)
+		s.booster = newBoosterForBody(cfg, s.firstStage, 0, s.rng, instrumentSeed)
 		for i, e := range s.booster.propulsion.Engines {
 			s.firstStage.engines[i].ID = e.ID
 		}
@@ -331,7 +330,7 @@ func (b *Booster) logBoostbackTrace(nav orbit.NavState) {
 		unit := dir.Unit()
 		pitchDeg = math.Acos(physics.Clamp(unit.Dot(up), -1, 1)) * physics.RadToDeg
 		if mass > 0 {
-			axActual = unit.Scale(thrust / mass).Dot(returnDir)
+			axActual = unit.Scale(b.attitude.ResultantThrust(thrust) / mass).Dot(returnDir)
 		}
 	}
 

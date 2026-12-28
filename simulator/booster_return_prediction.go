@@ -333,23 +333,11 @@ func (b *Booster) predictCoastInterceptWithAttitude(nav orbit.NavState, targetAl
 // cutting now or burning for one more guidance tick before cutting.
 func (b *Booster) shouldEndBoostback(nav orbit.NavState, dt float64) bool {
 	mass := b.dryMass() + b.sensedFuelMass
-	if mass <= 0 || dt <= 0 || b.elapsed-b.boostbackGroupStartedAt < 2.0 {
+	if mass <= 0 || dt <= 0 || b.elapsed-b.boostbackGroupStartedAt < 2.0 || b.sensedOmega.Norm() > boostbackExitRateLimit {
 		return false
 	}
-	if err, ok := b.boostbackAlignmentError(nav); ok && err > 20*physics.DegToRad {
-		return false
-	}
-	if b.sensedOmega.Norm() > 2.5*physics.DegToRad {
-		return false
-	}
-	thrustAccel := b.sensedThrustDirection().Unit().Scale(b.propulsion.TotalThrust / mass)
-	target := b.Config.BoosterTargetApoapsis
-	if target > 0 && nav.RadialVelocity > 0 && nav.Elements.Elliptical &&
-		nav.Altitude+1000 < target && nav.Elements.ApoapsisAltitude > target {
-		if miss, _, ok := b.boostbackHandoverErrors(nav); !ok || miss.Dot(b.boostbackReturnDirection(nav)) < 0 {
-			return false
-		}
-	}
+	thrust := b.attitude.ResultantThrust(b.propulsion.TotalThrust)
+	thrustAccel := b.sensedThrustDirection().Unit().Scale(thrust / mass)
 	now := boostbackRundownState(nav, thrustAccel, 0)
 	next := boostbackRundownState(nav, thrustAccel, dt)
 	nowScore, nowOK := b.boostbackCutoffScore(now)
@@ -418,14 +406,11 @@ func (b *Booster) boostbackCutoffScore(nav orbit.NavState) (float64, bool) {
 	if target <= 0 {
 		return lateral, true
 	}
-	const (
-		minReturnApogee = 80000.0
-		maxReturnApogee = 122000.0
-	)
+	const minReturnApogee = 80000.0
 	r := nav.Position.Norm()
 	vt := nav.TransverseVelocity
 	radialExcess := 0.0
-	rCeil := physics.EarthRadius + math.Max(maxReturnApogee, nav.Altitude+1000)
+	rCeil := physics.EarthRadius + math.Max(target, nav.Altitude)
 	if r < rCeil {
 		cRatio := r / rCeil
 		radialAtCeil := math.Sqrt(math.Max(0, 2*physics.GM*(1/r-1/rCeil)-vt*vt*(1-cRatio*cRatio)))

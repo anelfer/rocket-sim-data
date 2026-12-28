@@ -256,6 +256,30 @@ func (s *SurfaceSet) allocateLegacy(mcmd, airBody physics.Vec3, dynamicPressure,
 	}
 }
 
+// finTorqueSamples holds evaluations of one surface in one flight state.
+type finTorqueSamples struct {
+	occupied uint64
+	entries  [64]struct {
+		bits   uint64
+		torque physics.Vec3
+	}
+}
+
+func (s *finTorqueSamples) at(fin *physics.ControlSurface, angle float64, airBody physics.Vec3, pressure, mach, com float64) physics.Vec3 {
+	bits := math.Float64bits(angle)
+	// Multiplicative hash into 64 slots. Check every bit of the angle so
+	// that a collision only costs a recomputation.
+	slot := (bits * 0x9e3779b97f4a7c15) >> 58
+	entry := &s.entries[slot]
+	mask := uint64(1) << slot
+	if s.occupied&mask == 0 || entry.bits != bits {
+		entry.bits = bits
+		entry.torque = fin.Torque(angle, airBody, pressure, mach, com)
+		s.occupied |= mask
+	}
+	return entry.torque
+}
+
 // allocateOptimal — solver для решётчатых рулей бустера. Раньше запрос
 // сначала схлопывался в одно число (demand = want/PitchAuthority), а затем
 // размазывался по рулям фиксированными долями (pitchShare=1.0,
@@ -329,11 +353,19 @@ func (s *SurfaceSet) allocateOptimal(mcmd, airBody physics.Vec3, dynamicPressure
 		return
 	}
 
+	// The three authority probes and both searches repeatedly visit the same
+	// grid points. Only the deflection varies for a given fin during this call.
+	// Keep the cache local and the original summation order unchanged.
+	var samples [8]finTorqueSamples
+	torqueAt := func(i int, angle float64) physics.Vec3 {
+		return samples[i].at(&s.Surfaces[i], angle, airBody, dynamicPressure, mach, comFromNose)
+	}
+
 	searchTorque := func(x0 [8]float64, target physics.Vec3, passes, gridSteps int) ([8]float64, physics.Vec3) {
 		x := x0
 		var t [8]physics.Vec3
 		for j := 0; j < n; j++ {
-			t[j] = s.Surfaces[j].Torque(x[j], airBody, dynamicPressure, mach, comFromNose)
+			t[j] = torqueAt(j, x[j])
 		}
 		sumT := func() physics.Vec3 {
 			total := physics.Vec3{}
@@ -363,7 +395,7 @@ func (s *SurfaceSet) allocateOptimal(mcmd, airBody physics.Vec3, dynamicPressure
 				fGrid := float64(gridSteps)
 				for step := 0; step <= gridSteps; step++ {
 					candidate := lo + (hi-lo)*float64(step)/fGrid
-					t[i] = s.Surfaces[i].Torque(candidate, airBody, dynamicPressure, mach, comFromNose)
+					t[i] = torqueAt(i, candidate)
 					d := sumT().Sub(target)
 					if l := d.Dot(d); l < bestLoss {
 						bestLoss = l

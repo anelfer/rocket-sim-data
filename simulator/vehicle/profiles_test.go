@@ -34,9 +34,12 @@ func TestProfilesAreConsistent(t *testing.T) {
 				p.ID, twr)
 		}
 
-		if math.Abs(mass/1000-p.LiftoffMass) > p.LiftoffMass*0.05 {
+		if math.Abs(mass/1000-p.LiftoffMass) > 1e-6 {
 			t.Errorf("%s: в каталоге стартовая масса %.0f т, в конфигурации %.0f т",
 				p.ID, p.LiftoffMass, mass/1000)
+		}
+		if p.LiftoffThrust != thrust/1e6 || p.Payload != cfg.PayloadMass/1000 {
+			t.Errorf("%s: тяга или нагрузка в каталоге не совпадают с конфигурацией", p.ID)
 		}
 		t.Logf("%-10s %d + %d двигателей, %.0f т, %.1f МН, тяговооружённость %.2f",
 			p.ID, p.FirstStageEngines, p.SecondStageEngines,

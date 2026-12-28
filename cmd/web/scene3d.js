@@ -1024,7 +1024,7 @@ function gridFinFaces(faces, toWorld, fins, stageLen, r) {
   // рулями fin_1 (0°) и fin_3 (180°) на уровне 0.93 длины расположены
   // силовые цапфы захвата для рук Mechazilla.
   const station = stageLen * 0.945;
-  const lugStation = stageLen * 0.93;
+  const lugStation = S3.tower?.lugHeight ?? stageLen * 0.93;
   const rad = Math.PI / 180;
   const span = 5.0;   // радиальный вылет руля V3 от борта, м
   const width = 3.6;  // хорда/ширина решётки по окружности, м
@@ -1073,8 +1073,8 @@ function gridFinFaces(faces, toWorld, fins, stageLen, r) {
     // Силовые подкрыльевые цапфы захвата (только под парой 0°/180°, ложатся
     // прямо на верхние полки сведённых балок Mechazilla).
     if (i === 0 || i === 2) {
-      const lugOut = r + 2.3;
-      const hw = 0.42, hh = 0.48;
+      const lugOut = r + (S3.tower?.lugProjection ?? 2.3);
+      const hw = (S3.tower?.lugWidth ?? 0.20) / 2, hh = 0.48;
       const lp = (rr, tt, dx) => ({
         x: lugStation + dx,
         y: rr * s + tt * tc,

@@ -55,6 +55,27 @@ type EngineGimbalState struct {
 	Pitch, Yaw float64
 }
 
+// Ограничение относится к полному углу отклонения сопла. Проекция
+// на круг сохраняет азимут команды и при одновременном насыщении двух осей.
+func (g EngineGimbalState) limited(limit float64) EngineGimbalState {
+	if limit <= 0 {
+		return EngineGimbalState{}
+	}
+	if angle := math.Hypot(g.Pitch, g.Yaw); angle > limit {
+		scale := limit / angle
+		return EngineGimbalState{Pitch: g.Pitch * scale, Yaw: g.Yaw * scale}
+	}
+	return g
+}
+
+// Цель уже ограничена по углу. При сужении допуска на следующем
+// этапе полёта привод возвращается внутрь круга с той же конечной скоростью.
+func (g EngineGimbalState) approach(target EngineGimbalState, step float64) EngineGimbalState {
+	delta := EngineGimbalState{Pitch: target.Pitch - g.Pitch, Yaw: target.Yaw - g.Yaw}
+	delta = delta.limited(step)
+	return EngineGimbalState{Pitch: g.Pitch + delta.Pitch, Yaw: g.Yaw + delta.Yaw}
+}
+
 // enginePosition возвращает положение двигателя относительно ЦМ в связанных
 // осях корпуса (X — Forward/продольная, Y — Right, Z — Down), м.
 //
@@ -77,13 +98,14 @@ func enginePosition(e EngineActuator, armAxial float64) physics.Vec3 {
 // ко всему блоку разом: pitch отклоняет тягу к Down (нос поднимается —
 // см. её комментарий), yaw — к -Right.
 func engineDirectionBody(pitch, yaw float64) physics.Vec3 {
-	cp, sp := math.Cos(pitch), math.Sin(pitch)
-	cy, sy := math.Cos(yaw), math.Sin(yaw)
-	dir := physics.Vec3{X: cp * cy, Y: -sy, Z: sp}
-	if n := dir.Norm(); n > 1e-9 {
-		return dir.Scale(1 / n)
+	// Pitch и yaw задают компоненты одного вектора отклонения.
+	// Угол с продольной осью равен его длине при любом азимуте.
+	angle := math.Hypot(pitch, yaw)
+	if angle == 0 {
+		return physics.Vec3{X: 1}
 	}
-	return physics.Vec3{X: 1}
+	s, c := math.Sincos(angle)
+	return physics.Vec3{X: c, Y: -yaw * (s / angle), Z: pitch * (s / angle)}
 }
 
 // engineForceTorque — РЕАЛЬНАЯ (нелинейная) сила и момент от всего блока
@@ -201,6 +223,24 @@ func allocateEngineGimbal(engines []EngineActuator, armAxial float64,
 		targetTorque.Y - baselineTorque.Y,
 		targetTorque.Z - baselineTorque.Z,
 	}
+	// При одновременном запросе момента по тангажу/рысканию и по крену не даём
+	// дифференциальному каналу крена (чьё плечо EngineRingRadius в 30+ раз короче
+	// GimbalArm) насытить упоры ±maxGimbal и обнулить или инвертировать главный
+	// управляющий момент по тангажу и рысканию на трёх центральных камерах.
+	if math.Hypot(b[4], b[5]) > 1e-3*torqueScale {
+		maxRollShare := 0.0
+		rollFrac := 0.30
+		if maxGimbal <= 7.0*physics.DegToRad {
+			rollFrac = 0.12
+		}
+		sinRollCap := math.Sin(rollFrac * maxGimbal)
+		for _, e := range engines {
+			if e.Thrust > 0 && e.Gimbal {
+				maxRollShare += e.Thrust * math.Hypot(e.RadialX, e.RadialY) * sinRollCap
+			}
+		}
+		b[3] = physics.Clamp(b[3], -maxRollShare, maxRollShare)
+	}
 
 	// Нормальные уравнения взвешенного МНК с тихоновской регуляризацией:
 	// (AᵀWA + λI)x = AᵀWb. Матрица n×n (n≤26) — прямое решение дешевле
@@ -226,12 +266,14 @@ func allocateEngineGimbal(engines []EngineActuator, armAxial float64,
 
 	x := solveLinearSystem(normal, rhs)
 	for i, c := range cols {
-		v := physics.Clamp(x[i], -maxGimbal, maxGimbal)
 		if c.isPitch {
-			result[c.engineIdx].Pitch = v
+			result[c.engineIdx].Pitch = x[i]
 		} else {
-			result[c.engineIdx].Yaw = v
+			result[c.engineIdx].Yaw = x[i]
 		}
+	}
+	for i, g := range result {
+		result[i] = g.limited(maxGimbal)
 	}
 	return result
 }

@@ -3,6 +3,7 @@ package simulator
 import (
 	"log"
 	"math"
+	"slices"
 
 	"rocketTelemetrySim/simulator/orbit"
 	"rocketTelemetrySim/simulator/physics"
@@ -38,6 +39,9 @@ import (
 // -----------------------------------------------------------------------------
 
 const (
+	// Shared by boostbackThrottle and its forward model.
+	boostbackThrottleLimit = 0.60
+
 	// slewPredictStep — dtPred, the predictor's own integration step, s.
 	// VehicleAttitude.Update further subdivides this internally (≤0.01 s
 	// per its own rule) for the rotational integration; this is only the
@@ -154,7 +158,7 @@ type slewCheckpoint struct {
 // (it is stateless — kp·err−kd·ω, no integrator — so there is nothing extra
 // to lose there), gimbal actuator position AND rate-limit history
 // (GimbalPitch/Yaw/Roll, EngineGimbal — explicitly deep-copied since the
-// slice would otherwise alias the real one), and SensedOrientation. What is
+// slice would otherwise alias the real one), and the initial state estimate. What is
 // NOT carried over, and frozen instead for the run's whole horizon: engine
 // group composition (commissioned indices), mass-layout fractions,
 // atmosphere/dynamic pressure/Mach, and referenceAngularAccel — see the
@@ -178,7 +182,20 @@ func (b *Booster) predictPostSlewState(nav orbit.NavState, targetDir physics.Vec
 	horizon float64, checkpointOffsets []float64,
 ) (boostbackSlewResult, []slewCheckpoint) {
 	sim := b.attitude
-	sim.EngineGimbal = append([]EngineGimbalState(nil), b.attitude.EngineGimbal...)
+	sim.EngineGimbal = slices.Clone(b.attitude.EngineGimbal)
+	if fins := sim.Surfaces; fins != nil {
+		cloned := *fins
+		cloned.Deflection = slices.Clone(fins.Deflection)
+		cloned.Command = slices.Clone(fins.Command)
+		sim.Surfaces = &cloned
+	}
+	// Seed from navigation, then close the attitude loop on the predicted
+	// state. Reusing the last gyro sample for every step freezes feedback.
+	if b.sensedOrientation.Norm() > 1e-9 {
+		sim.Orientation, sim.Omega = b.sensedOrientation, b.sensedOmega
+	}
+	sim.SensedOrientation = physics.Quaternion{}
+	sim.HasSensedOmega = false
 
 	pos, vel := nav.Position, nav.Velocity
 	// Стартовая масса прогноза — бортовая оценка (sensedFuelMass), той же
@@ -193,7 +210,6 @@ func (b *Booster) predictPostSlewState(nav orbit.NavState, targetDir physics.Vec
 	dynamicPressure := nav.DynamicPressure
 	mach := machNumber(nav.AirRelativeVelocity.Norm(), atm.SoundSpeed)
 	airRelative := nav.AirRelativeVelocity
-	aeroStable := tailFirstInFlow(sim.Orientation, airRelative)
 
 	length := b.Config.FirstStageLength
 	radius := b.Config.Diameter / 2
@@ -208,7 +224,7 @@ func (b *Booster) predictPostSlewState(nav orbit.NavState, targetDir physics.Vec
 
 	perEngine := vehicle.ThrustAtAltitude(b.Config.FirstStage, atm.Pressure)
 	isp := cfgVacuumISP(b.Config)
-	commissioned := b.propulsion.Commissioned
+	active := b.propulsion.RunningEngines()
 
 	engines := make([]EngineActuator, len(b.engineLayout))
 	running := make([]bool, len(engines))
@@ -221,7 +237,10 @@ func (b *Booster) predictPostSlewState(nav orbit.NavState, targetDir physics.Vec
 		engines[i] = EngineActuator{ID: id, RadialX: layout.X, RadialY: layout.Y, Gimbal: layout.Gimbal}
 	}
 
-	right := sim.Orientation.Rotate(physics.Vec3{Y: 1})
+	right := b.commandedRight
+	if right.Norm() < 1e-9 {
+		right = sim.Orientation.Rotate(physics.Vec3{Y: 1})
+	}
 	frame := nav.Frame
 
 	thrustAngle := func() float64 {
@@ -252,11 +271,11 @@ func (b *Booster) predictPostSlewState(nav orbit.NavState, targetDir physics.Vec
 	nextOffset := 0
 
 	elapsed := 0.0
-	for elapsed < horizon {
+	for elapsed+1e-9 < horizon {
 		angleErr := thrustAngle()
 
-		available := perEngine * float64(commissioned)
-		throttle := boostbackAlignmentThrottle(angleErr, 1.0, available, mass, b.minThrottle())
+		available := perEngine * float64(active)
+		throttle := math.Min(boostbackThrottleLimit, boostbackAlignmentThrottle(angleErr, 1.0, available, mass, b.minThrottle()))
 
 		thrustPer := perEngine * throttle
 		for i := range engines {
@@ -266,7 +285,7 @@ func (b *Booster) predictPostSlewState(nav orbit.NavState, targetDir physics.Vec
 				engines[i].Thrust = 0
 			}
 		}
-		totalThrust := thrustPer * float64(commissioned)
+		totalThrust := thrustPer * float64(active)
 
 		commandedDir = predictAdvanceReference(commandedDir, targetDir, &commandedRate,
 			slewPredictStep, referenceAlpha, sim.Orientation)
@@ -292,12 +311,13 @@ func (b *Booster) predictPostSlewState(nav orbit.NavState, targetDir physics.Vec
 			GimbalArm:         gimbalArmFixed,
 			EngineRingRadius:  b.Config.EngineRingRadius,
 			Controllable:      totalThrust > 0,
-			AeroStable:        aeroStable,
+			AeroStable:        tailFirstInFlow(sim.Orientation, airRelative),
+			AggressiveSlew:    math.IsNaN(b.boostbackBurnStart),
 			Engines:           engines,
 		})
 
 		thrustDir := sim.ThrustDirection()
-		accel := thrustDir.Scale(totalThrust / mass).Add(physics.GravityAcceleration(pos))
+		accel := thrustDir.Scale(sim.ResultantThrust(totalThrust) / mass).Add(physics.GravityAcceleration(pos))
 		vel = vel.Add(accel.Scale(slewPredictStep))
 		pos = pos.Add(vel.Scale(slewPredictStep))
 
@@ -325,7 +345,7 @@ func (b *Booster) predictPostSlewState(nav orbit.NavState, targetDir physics.Vec
 				TorqueNorm:      sim.ControlTorque.Norm(),
 				AlphaDeg:        alpha.Norm() * physics.RadToDeg,
 				Throttle:        throttle,
-				EngineCount:     commissioned,
+				EngineCount:     active,
 			})
 			nextOffset++
 		}
@@ -393,18 +413,17 @@ func predictAdvanceReference(dir, natural physics.Vec3, rate *float64, dt, alpha
 	}
 	next := physics.QuaternionFromAxisAngle(axis, step).Rotate(current)
 
-	const predictReferenceTrackingLimit = 25 * physics.DegToRad
 	body := bodyOrientation.Rotate(physics.Vec3{X: 1}).Unit()
 	ref := next.Unit()
 	lag := math.Acos(physics.Clamp(body.Dot(ref), -1, 1))
-	if lag <= predictReferenceTrackingLimit {
+	if lag <= referenceTrackingLimit {
 		return next
 	}
 	leashAxis := body.Cross(ref)
 	if leashAxis.Norm() <= 1e-9 {
 		return next
 	}
-	return physics.QuaternionFromAxisAngle(leashAxis, predictReferenceTrackingLimit).Rotate(body)
+	return physics.QuaternionFromAxisAngle(leashAxis, referenceTrackingLimit).Rotate(body)
 }
 
 // boostbackAlignmentThrottle is the same two-gate formula as

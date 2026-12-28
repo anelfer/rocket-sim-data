@@ -63,7 +63,7 @@ func solveMode(s Setup, m mode) Trajectory {
 
 	switch sol.Status {
 	case socp.StatusOptimal:
-	case socp.StatusInfeasible, socp.StatusUnbounded:
+	case socp.StatusInfeasible:
 		return Trajectory{Status: StatusInfeasible, Iterations: sol.Iterations}
 	default:
 		return Trajectory{Status: StatusFailed, Iterations: sol.Iterations}
@@ -248,6 +248,10 @@ type PlanOptions struct {
 	// Refine — сколько шагов уточнения золотым сечением после грубого
 	// просмотра.
 	Refine int
+
+	// AcceptanceTolerance — допустимый горизонтальный промах при выборе
+	// времени полёта, м. По умолчанию 1 м. Не меняет ограничений решателя.
+	AcceptanceTolerance float64
 }
 
 // DefaultPlanOptions — перебор, с которым наведение работает в полёте.
@@ -263,6 +267,14 @@ func DefaultPlanOptions(minNodes, maxNodes int) PlanOptions {
 // Сравнивать их взвешенной суммой было бы неверно по той же причине, по
 // которой Solve не сводит две задачи в одну.
 func Plan(s Setup, opt PlanOptions) Trajectory {
+	return planHorizons(opt, func(n int) Trajectory {
+		trial := s
+		trial.Nodes = n
+		return Solve(trial)
+	})
+}
+
+func planHorizons(opt PlanOptions, solve func(int) Trajectory) Trajectory {
 	lo, hi := opt.MinNodes, opt.MaxNodes
 	if lo < 2 {
 		lo = 2
@@ -271,14 +283,21 @@ func Plan(s Setup, opt PlanOptions) Trajectory {
 		return Trajectory{Status: StatusInfeasible}
 	}
 
+	tolerance := opt.AcceptanceTolerance
+	if tolerance <= 0 {
+		tolerance = 1
+	}
 	cache := map[int]Trajectory{}
+	failure := StatusInfeasible
 	eval := func(n int) Trajectory {
 		if t, ok := cache[n]; ok {
 			return t
 		}
-		trial := s
-		trial.Nodes = n
-		t := Solve(trial)
+		t := solve(n)
+		if t.Status == StatusFailed {
+			// Численный сбой не доказывает недостижимость цели.
+			failure = StatusFailed
+		}
 		cache[n] = t
 		return t
 	}
@@ -292,10 +311,9 @@ func Plan(s Setup, opt PlanOptions) Trajectory {
 		if a.Status != StatusOptimal {
 			return true
 		}
-		// Промах важнее топлива, но различать промахи ниже метра
-		// бессмысленно: это заведомо ниже точности самой постановки
-		// (сетка, замороженное сопротивление, шум навигации).
-		if math.Abs(a.Miss-b.Miss) > 1 {
+		// Топливо решает только при попадании обоих вариантов в допуск
+		// либо при одинаковом промахе за его пределами.
+		if (a.Miss > tolerance || b.Miss > tolerance) && a.Miss != b.Miss {
 			return b.Miss < a.Miss
 		}
 		return b.FuelUsed < a.FuelUsed
@@ -314,8 +332,17 @@ func Plan(s Setup, opt PlanOptions) Trajectory {
 			best, bestN = t, n
 		}
 	}
+	// При узком окне грубая сетка может пропустить единственный
+	// допустимый горизонт. Широкий поиск оставляем ограниченным.
+	if hi-lo+1 <= 6 && (bestN < 0 || best.Miss > tolerance) {
+		for n := lo; n <= hi; n++ {
+			if t := eval(n); better(best, t) {
+				best, bestN = t, n
+			}
+		}
+	}
 	if bestN < 0 {
-		return Trajectory{Status: StatusInfeasible}
+		return Trajectory{Status: failure}
 	}
 
 	// Уточнение золотым сечением внутри отрезка между соседними точками

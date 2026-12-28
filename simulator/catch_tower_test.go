@@ -74,7 +74,7 @@ func TestCatchRejectsMissedGap(t *testing.T) {
 	tAlong, _, tUp := tower.Target()
 
 	good := catchPass{
-		Valid: true, Crossed: true,
+		Valid: true, Crossed: true, LugSupport: [2]bool{true, true},
 		Along: tAlong, Across: 0, Up: tUp,
 		Vertical: 1, Horizontal: 0.5, Tilt: 1, AngularRate: 0.5,
 	}
@@ -95,7 +95,7 @@ func TestCatchRejectsMissedGap(t *testing.T) {
 	// Не пересёк плоскость — захвата нет ни при каких числах.
 	notYet := good
 	notYet.Crossed = false
-	if tower.caught(notYet) == false && notYet.Success {
+	if tower.caught(notYet) {
 		t.Error("успех выставлен без пересечения плоскости")
 	}
 }
@@ -104,7 +104,7 @@ func TestMovingArmsTrimLateralCatchError(t *testing.T) {
 	tower := newCatchTower(vehicle.StarshipConfig())
 	tAlong, _, tUp := tower.Target()
 	p := catchPass{
-		Valid: true, Crossed: true,
+		Valid: true, Crossed: true, LugSupport: [2]bool{true, true},
 		Along: tAlong, Across: 4, Up: tUp,
 		Vertical: 1, Horizontal: 0.5, Tilt: 1, AngularRate: 0.5,
 		ArmAcross: 4,
@@ -185,6 +185,14 @@ func TestArmContactCoversFinitePhysicalReach(t *testing.T) {
 
 func TestTowerArmTrackerRespectsTravelAndMovesTowardVehicle(t *testing.T) {
 	b, _ := boosterInCoast(t, 1)
+	b.phase = BoosterFinalDivert
+	b.towerLink, b.towerObsFresh = true, true
+	b.setEngineGroup(boosterLandingLow)
+	b.attitude.Orientation, _ = physics.AimBasis(physics.ECEFToECI(b.tower.up, b.elapsed),
+		physics.ECEFToECI(b.tower.across, b.elapsed))
+	b.returnChecked = true
+	b.plan.Decision = landingCommitted
+	b.exchangeTowerStatus()
 	if math.Abs(b.towerArmGap-b.tower.ArmOpenGap) > 1e-9 {
 		t.Fatalf("до снижения руки должны быть разведены: %.2f вместо %.2f м",
 			b.towerArmGap, b.tower.ArmOpenGap)
@@ -205,6 +213,14 @@ func TestTowerArmTrackerRespectsTravelAndMovesTowardVehicle(t *testing.T) {
 	if math.Abs(b.towerArmVelocity) > b.tower.ArmTrackSpeed+1e-9 {
 		t.Fatalf("скорость каретки %.2f превышает предел %.2f м/с",
 			b.towerArmVelocity, b.tower.ArmTrackSpeed)
+	}
+	if b.towerArmGap <= b.tower.ArmGap || b.towerArmGap >= b.tower.ArmOpenGap {
+		t.Fatal("expected a partially closed funnel above lock height")
+	}
+	b.state.Position = physics.ECEFToECI(target.Sub(b.tower.up.Scale(15)), b.elapsed)
+	b.state.Velocity = physics.CorotatingVelocity(b.state.Position).Add(down)
+	for i := 0; i < 200; i++ {
+		b.updateTowerArms(b.state, b.elapsed, 0.05)
 	}
 	if math.Abs(b.towerArmGap-b.tower.ArmGap) > 1e-9 {
 		t.Fatalf("руки не сомкнулись до рабочего просвета: %.2f вместо %.2f м",
@@ -245,7 +261,7 @@ func TestCatchRejectsExcessiveState(t *testing.T) {
 	tAlong, _, tUp := tower.Target()
 
 	base := catchPass{
-		Valid: true, Crossed: true,
+		Valid: true, Crossed: true, LugSupport: [2]bool{true, true},
 		Along: tAlong, Up: tUp,
 		Vertical: 1, Horizontal: 0.5, Tilt: 1, AngularRate: 0.5,
 	}
@@ -356,5 +372,152 @@ func TestCatchTiltLimitClosesNearPlane(t *testing.T) {
 	}
 	if rising := at(5, +2); rising > far {
 		t.Errorf("на подъёме предел наклона раскрылся: %.3f рад против %.3f", rising, far)
+	}
+}
+
+func TestTwoLugsMustRestOnFiniteBeams(t *testing.T) {
+	t0 := newCatchTower(vehicle.StarshipConfig())
+	if t0.ArmLength != 36 || t0.LugWidth != 0.2 {
+		t.Fatal("unexpected tower dimensions")
+	}
+	b := Booster{flightBody: &flightBody{}, tower: t0}
+	support := func(p catchPass) [2]bool {
+		poses := t0.lugPoses(physics.Vec3{X: p.Along, Y: p.Across, Z: t0.deckHeight()}, b.attitude.Orientation, 0)
+		return [2]bool{t0.supportSide(poses[0], 0, t0.ArmGap) != 0, t0.supportSide(poses[1], 0, t0.ArmGap) != 0}
+	}
+	p := catchPass{Valid: true, Crossed: true, Along: t0.ArmReach, Up: t0.CatchHeight, ArmGap: t0.ArmGap}
+	b.attitude.Orientation, _ = physics.AimBasis(t0.up, t0.along)
+	p.LugSupport = support(p)
+	if !t0.caught(p) {
+		t.Fatalf("upright and aligned: %+v", p)
+	}
+	b.attitude.Orientation, _ = physics.AimBasis(t0.up, t0.across)
+	p.LugSupport = support(p)
+	if t0.caught(p) || t0.armContact(p) {
+		t.Fatal("90 degree roll supported by empty space")
+	}
+	b.attitude.Orientation, _ = physics.AimBasis(t0.up, t0.along)
+	p.Across = 1.13
+	p.LugSupport = support(p)
+	if !t0.centerAccepted(p) || p.LugSupport[0] == p.LugSupport[1] || t0.caught(p) || !t0.armContact(p) {
+		t.Fatalf("one-sided contact: %+v", p)
+	}
+	p.Across = 0
+	p.Along = t0.TowerWidth/2 + t0.ArmLength + 1
+	if support(p) != ([2]bool{}) {
+		t.Fatal("past the beam tips")
+	}
+}
+
+func TestLugsCrossAtDifferentTimes(t *testing.T) {
+	const elapsed = 380.0
+	const dt = 0.05
+	tower := newCatchTower(testBoosterConfig(t))
+	initial := physics.ECEFToECI(tower.TargetECEF(), elapsed)
+	b := newTestBooster(t, initial, physics.CorotatingVelocity(initial), elapsed)
+	h := b.gimbalArm()
+	// A 2 degree lateral tilt gives more than 40 cm height difference.
+	// Hold the midpoint centered throughout a slow, co-rotating descent.
+	pose := func(at, z float64) (VehicleState, physics.Quaternion) {
+		axis := tower.up.Add(tower.across.Scale(math.Tan(2 * physics.DegToRad))).Unit()
+		q, _ := physics.AimBasis(physics.ECEFToECI(axis, at), physics.ECEFToECI(tower.along, at))
+		com := tower.TargetECEF().Add(tower.up.Scale(tower.LugHeight + z)).Sub(axis.Scale(tower.LugHeight - h))
+		pos := physics.ECEFToECI(com.Sub(com.Unit().Scale(h)), at)
+		return VehicleState{Position: pos, Velocity: physics.CorotatingVelocity(pos).Sub(physics.ECEFToECI(tower.up, at))}, q
+	}
+	prev, q := pose(elapsed, 0.5)
+	b.state = prev
+	b.phase = BoosterLandingBurn
+	b.returnChecked = true
+	b.plan.Decision = landingCommitted
+	b.towerArmGap = tower.ArmGap
+	b.towerLink, b.towerObsFresh = true, true
+	b.setEngineGroup(boosterLandingLow)
+	for i := 1; i <= 20; i++ {
+		start := b.elapsed
+		b.elapsed = elapsed + float64(i)*dt
+		b.state, b.attitude.Orientation = pose(b.elapsed, 0.5-float64(i)*dt)
+		b.exchangeTowerStatus()
+		b.sampleLugs(prev, q, start, 0, tower.ArmGap)
+		if i == 10 && b.lugContacts[0].crossed == b.lugContacts[1].crossed {
+			t.Fatal("expected only the lower lug at midpoint")
+		}
+		prev, q = b.state, b.attitude.Orientation
+	}
+	a, c := b.lugContacts[0], b.lugContacts[1]
+	if !a.safe || !c.safe || !a.supported || !c.supported || a.side == c.side || math.Abs(a.at-c.at) < 0.4 {
+		t.Fatalf("invalid independent contacts %+v %+v", a, c)
+	}
+}
+
+func TestTowerLugsLandOnTopFace(t *testing.T) {
+	tower := newCatchTower(vehicle.StarshipConfig())
+	_, _, nozzle := tower.Target()
+	if math.Abs(nozzle+tower.LugHeight-(tower.ArmHeight+tower.ArmThickness/2)) > 1e-9 {
+		t.Fatal("the nominal lug plane must be on the upper surface of the arm")
+	}
+}
+
+func TestTowerCylinderHasFlatEndsAndRoundCorners(t *testing.T) {
+	lo := physics.Vec3{Y: -2, Z: -1.5}
+	hi := physics.Vec3{X: 36, Y: 2, Z: 1.5}
+	for _, tc := range []struct {
+		name      string
+		base, tip physics.Vec3
+		hit       bool
+	}{
+		{"above the beam", physics.Vec3{X: 28, Z: 1.6}, physics.Vec3{X: 28, Z: 73}, false},
+		{"touches top face", physics.Vec3{X: 28, Z: 1.5}, physics.Vec3{X: 28, Z: 73}, true},
+		{"outside corner", physics.Vec3{X: 40, Y: 6, Z: -3}, physics.Vec3{X: 40, Y: 6, Z: 60}, false},
+		{"grazes corner", physics.Vec3{X: 39, Y: 5, Z: -3}, physics.Vec3{X: 39, Y: 5, Z: 60}, true},
+		{"tilted base edge", physics.Vec3{X: 28, Y: 5, Z: 2}, physics.Vec3{X: 28, Y: -10, Z: 70}, true},
+		{"tilted away", physics.Vec3{X: 28, Y: 5, Z: 2}, physics.Vec3{X: 28, Y: 20, Z: 70}, false},
+	} {
+		if hit := cylinderIntersectsBeam(tc.base, tc.tip, lo, hi, 4.5); hit != tc.hit {
+			t.Errorf("%s: hit=%v, want %v", tc.name, hit, tc.hit)
+		}
+	}
+}
+
+func TestTowerStepInterpolatesAttitudeAndMovingArms(t *testing.T) {
+	b := Booster{flightBody: &flightBody{}, towerArmGap: 12, towerArmAcross: 2}
+	b.attitude.Orientation = physics.QuaternionFromAxisAngle(physics.Vec3{Z: 1}, 0.4)
+	start := towerSample{q: physics.Quaternion{W: -1}, arc: 1, gap: 13}
+	mid := b.sampleTowerStep(start, 0.5)
+	dir := mid.q.Rotate(physics.Vec3{X: 1})
+	if math.Abs(dir.Y-math.Sin(0.2)) > 1e-9 || mid.arc != 1.5 || mid.gap != 12.5 {
+		t.Fatalf("motion not evaluated at the same instant: %+v", mid)
+	}
+}
+
+func TestTowerLugMotionAboutMassCentre(t *testing.T) {
+	tower := newCatchTower(testBoosterConfig(t))
+	st := VehicleState{Position: tower.TargetECEF()}
+	b := newTestBooster(t, st.Position, st.Velocity, 0)
+	h := b.gimbalArm()
+	if h <= 0 || h >= tower.LugHeight {
+		t.Fatalf("invalid centre of mass height %.3f", h)
+	}
+	up := st.Position.Unit()
+	com := st.Position.Add(up.Scale(h))
+	// The mass centre is at rest in ECI. Rotation about body Y must
+	// move the nozzle and the lug station in opposite directions.
+	const rate = 0.02
+	b.attitude.Omega = physics.Vec3{Y: rate}
+	for _, tilt := range []float64{0, 3 * physics.DegToRad} {
+		axis := up.Scale(math.Cos(tilt)).Add(tower.across.Scale(math.Sin(tilt)))
+		q, _ := physics.AimBasis(axis, tower.along)
+		lug, lugV := b.catchPointAt(st, q)
+		tail := b.nozzleState(st, q)
+		direction := tower.along.Cross(axis)
+		for _, tc := range []struct {
+			point, velocity physics.Vec3
+			lever           float64
+		}{{lug, lugV, tower.LugHeight - h}, {tail.Position, tail.Velocity, -h}} {
+			if tc.point.Sub(com).Sub(axis.Scale(tc.lever)).Norm() > 1e-7 ||
+				tc.velocity.Sub(direction.Scale(rate*tc.lever)).Norm() > 1e-9 {
+				t.Fatalf("wrong motion at tilt %.4f, lever %.2f: displacement %+v velocity %+v", tilt, tc.lever, tc.point.Sub(com), tc.velocity)
+			}
+		}
 	}
 }

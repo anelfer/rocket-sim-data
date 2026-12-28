@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"rocketTelemetrySim/control"
-	"rocketTelemetrySim/simulator/physics"
 	"rocketTelemetrySim/simulator/propulsion"
 )
 
@@ -219,9 +218,11 @@ type ControlSnapshot struct {
 
 // ControlSnapshot собирает состояние для интерфейса управления.
 func (s *Simulation) ControlSnapshot() ControlSnapshot {
-	tel := s.Snapshot()
-
+	// Представления насосов и клапанов читают также состояние механизмов.
+	// Удерживаем блокировку до копирования всех значений обеих ступеней.
 	s.mu.RLock()
+	defer s.mu.RUnlock()
+	tel := s.telemetry
 	snap := ControlSnapshot{
 		ModelTime: s.elapsed,
 		RunState:  s.runState,
@@ -250,26 +251,7 @@ func (s *Simulation) ControlSnapshot() ControlSnapshot {
 		snap.RealTime = ref.Sub(s.startedAt).Seconds()
 	}
 	engine := s.propulsion.PrimaryEngine()
-	all := append([]*propulsion.Engine(nil), s.propulsion.Engines...)
-
-	// Бустер — под тем же мьютексом, что и всё остальное состояние: он
-	// живёт в том же такте (Simulation.step), что и корабль, и его список
-	// двигателей может смениться (setEngineGroup) между этим RLock и тем
-	// моментом, когда снимок дойдёт до интерфейса.
-	booster := s.detachedBooster()
-	boosterBoard := s.boosterBoard
-	var boosterEngine *propulsion.Engine
-	var boosterAll []*propulsion.Engine
-	if booster != nil {
-		boosterEngine = booster.propulsion.PrimaryEngine()
-		boosterAll = append([]*propulsion.Engine(nil), booster.propulsion.Engines...)
-	}
-	boosterDt := s.Time.TickInterval.Seconds() * math.Max(s.Time.Scale, 0.01)
-	var boosterAxialAccel float64
-	if booster != nil {
-		boosterAxialAccel = booster.prevAxialAccel
-	}
-	s.mu.RUnlock()
+	all := s.propulsion.Engines
 
 	snap.SentAt = time.Now().UnixMilli()
 	snap.UnsafeMode, snap.DirectMode = s.board.Modes()
@@ -315,8 +297,12 @@ func (s *Simulation) ControlSnapshot() ControlSnapshot {
 	// по своей двигательной установке и своему пульту. Нет смысла заводить
 	// для него отдельные типы: PropulsionSystem и Board у обоих аппаратов
 	// один и тот же код, различается только то, чья это установка.
+	booster := s.detachedBooster()
+	boosterBoard := s.boosterBoard
 	snap.BoosterAvailable = booster != nil && boosterBoard != nil
 	if snap.BoosterAvailable {
+		boosterEngine := booster.propulsion.PrimaryEngine()
+		boosterAll := booster.propulsion.Engines
 		snap.BoosterEffects = boosterBoard.Effects()
 
 		boosterManual := make(map[string]bool)
@@ -326,22 +312,12 @@ func (s *Simulation) ControlSnapshot() ControlSnapshot {
 			}
 		}
 
-		boosterSample := propulsionControlSample(propulsionTelemetry(booster.propulsion, boosterDt, boosterAxialAccel))
-		boosterSample["vehicle.altitude"] = booster.state.Altitude() / 1000
-		boosterSample["vehicle.velocity"] = booster.state.Velocity.Norm()
-		boosterMass := booster.dryMass() + booster.state.FuelMass
-		boosterSample["vehicle.mass"] = boosterMass / 1000
-		if boosterMass > 0 {
-			boosterSample["vehicle.acceleration"] = booster.propulsion.TotalThrust / (boosterMass * physics.G0)
-		}
-		boosterSample = finalizeSample(boosterSample)
-		snap.BoosterSample = boosterSample
-
-		snap.BoosterValues = paramValues(boosterBoard, boosterSample)
+		snap.BoosterSample = s.boosterControlSampleLocked()
+		snap.BoosterValues = paramValues(boosterBoard, snap.BoosterSample)
 
 		boosterByID := make(map[string]propulsion.EngineTelemetry, len(boosterAll))
-		for _, e := range boosterAll {
-			boosterByID[e.ID] = e.Telemetry(boosterDt, e.Detailed)
+		for _, t := range s.boosterReadings.Engines {
+			boosterByID[t.ID] = t
 		}
 
 		snap.BoosterEngines = make([]EngineView, 0, len(boosterAll))

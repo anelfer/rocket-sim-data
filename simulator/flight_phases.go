@@ -8,7 +8,6 @@ import (
 	"rocketTelemetrySim/simulator/env"
 	"rocketTelemetrySim/simulator/orbit"
 	"rocketTelemetrySim/simulator/physics"
-	"rocketTelemetrySim/simulator/propulsion"
 	"rocketTelemetrySim/simulator/vehicle"
 )
 
@@ -156,7 +155,7 @@ const hotStageThrottle = 0.4
 
 // hotStageShipThrottle — газ трёх атмосферных камер корабля во время
 // горячего разделения. Они запускаются до раскрытия механического стыка;
-// динамика турбонасосов сама задаёт реальный набор тяги за эти три секунды.
+// динамика турбонасосов определяет набор тяги до расхождения ступеней.
 const hotStageShipThrottle = 1.0
 
 // hotStageEngines — сколько камер бустера остаётся работать при разделении.
@@ -173,7 +172,7 @@ func (s *Simulation) performMECO() {
 	// Горячее разделение.
 	//
 	// Обычная схема — выключить ступень целиком, разойтись и уже потом
-	// запускать верхнюю. Здесь иначе: бустер гасит всё, кроме трёх
+	// запускать верхнюю. Здесь иначе: бустер гасит всё, кроме пяти
 	// центральных камер, корабль зажигает свои двигатели прямо в связке,
 	// и расхождение идёт под тягой. Выигрыш — потерянные секунды свободного
 	// полёта и отсутствие осадки: у сверхтяжёлого носителя это десятки
@@ -260,7 +259,7 @@ func (s *Simulation) performStageSeparation() {
 		s.spentStage = env.NewSpentStage(
 			cfg.FirstStage.Name, s.state.Position, s.state.Velocity,
 			s.propulsion.TotalMass(), cfg.FirstStageLength, cfg.Diameter/2,
-			stageSkinTemp, s.elapsed, env.RandomTipOff(s.rng), s.wind)
+			stageSkinTemp, s.elapsed, env.RandomTipOff(s.eventRng), s.wind)
 	}
 
 	// Двигатели первой ступени улетают вместе с ней. Их наборы меток нужно
@@ -278,7 +277,7 @@ func (s *Simulation) performStageSeparation() {
 	s.flightBody = s.ship.flightBody
 	s.dryMass = s.propulsion.DryMass()
 	s.state.FuelMass = s.propulsion.PropellantMass()
-	s.fuelSensor = propulsion.NewSensorAt(propulsion.DefaultPropellantSensor(s.state.FuelMass), s.state.FuelMass)
+	s.fuelSensor = newPropellantSensor(s.state.FuelMass, s.Config.Manual.Effective().Propellant)
 	s.sensedFuelMass = s.state.FuelMass
 	s.propulsion.StartAll()
 	for i := range s.engines {

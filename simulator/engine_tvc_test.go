@@ -221,9 +221,99 @@ func TestAllocateEngineGimbal_RespectsBounds(t *testing.T) {
 	gimbal := allocateEngineGimbal(engines, arm, physics.Vec3{}, huge, 1, 1, maxGimbal)
 
 	for i, g := range gimbal {
-		if math.Abs(g.Pitch) > maxGimbal+1e-9 || math.Abs(g.Yaw) > maxGimbal+1e-9 {
-			t.Errorf("engine[%d]: gimbal=%+v превышает предел %.4f рад", i, g, maxGimbal)
+		if math.Hypot(g.Pitch, g.Yaw) > maxGimbal+1e-9 {
+			t.Errorf("engine[%d]: gimbal=%+v превышает угловой предел %.4f рад", i, g, maxGimbal)
 		}
+	}
+}
+
+func TestAllocateEngineGimbal_Diagonal(t *testing.T) {
+	const thrust, arm, maxGimbal = 2e6, 30.0, 15 * physics.DegToRad
+	engines := symmetricRing13(thrust)
+	forceScale := thrust * float64(len(engines))
+	torqueScale := forceScale * arm * math.Sin(maxGimbal)
+	target := physics.Vec3{Y: 3 * torqueScale, Z: -4 * torqueScale}
+	gimbal := allocateEngineGimbal(engines, arm, physics.Vec3{}, target, forceScale, torqueScale, maxGimbal)
+	for i, g := range gimbal {
+		dir := engineDirectionBody(g.Pitch, g.Yaw)
+		if math.Abs(dir.X-math.Cos(maxGimbal)) > 1e-9 || dir.Y <= 0 || math.Abs(dir.Z*4-dir.Y*3) > 1e-8 {
+			t.Errorf("engine[%d]: насыщение изменило азимут команды или угол на упоре: %+v", i, dir)
+		}
+	}
+}
+
+func TestGimbalVectorRate(t *testing.T) {
+	const dt = 0.01
+	for _, mapped := range []bool{false, true} {
+		in := nominalAttitudeInput(testFrame())
+		in.DynamicPressure = 0
+		if mapped {
+			in.Engines = []EngineActuator{{Gimbal: true, Thrust: in.Thrust}}
+		}
+		a := VehicleAttitude{Config: DefaultAttitudeControl()}
+		a.Init(in.Target, in.Frame)
+		a.HasSensedOmega = true
+		a.SensedOmega = physics.Vec3{Y: -0.3, Z: 0.4}
+		a.integrate(dt, in)
+		dir := a.localThrustDirection()
+		if dir.Y <= 0 || dir.Z <= 0 || math.Abs(math.Acos(dir.X)-a.Config.GimbalRate*dt) > 1e-10 {
+			t.Errorf("карта двигателей %t, неверная скорость привода при диагональной команде: %+v", mapped, dir)
+		}
+		if math.Abs(a.ControlTorque.Y-in.GimbalArm*in.Thrust*dir.Z) > 1e-6 ||
+			math.Abs(a.ControlTorque.Z+in.GimbalArm*in.Thrust*dir.Y) > 1e-6 {
+			t.Errorf("карта двигателей %t, момент %+v не соответствует силе %+v", mapped, a.ControlTorque, dir)
+		}
+	}
+
+	// Вход в терминальную фазу ограничивает команду, но не переносит
+	// мгновенно камеру из старого упора в новый.
+	current := EngineGimbalState{Pitch: 15 * physics.DegToRad}
+	next := current.approach(current.limited(11.5*physics.DegToRad), 18*physics.DegToRad*dt)
+	if math.Abs(next.Pitch*physics.RadToDeg-14.82) > 1e-10 {
+		t.Errorf("скачок при снижении углового предела: %.3f°", next.Pitch*physics.RadToDeg)
+	}
+}
+
+func TestResultantThrustPreservesVectorSum(t *testing.T) {
+	const angle = 15 * physics.DegToRad
+	s, c := math.Sincos(angle)
+	for _, tc := range []struct {
+		name         string
+		secondPitch  float64
+		fixed        bool
+		wantX, wantZ float64 // Доли от суммы модулей тяг.
+	}{
+		{"parallel", angle, false, c, s},
+		{"opposed", -angle, false, c, 0},
+		{"fixed-and-steered", angle, true, (1 + c) / 2, s / 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := nominalAttitudeInput(testFrame())
+			in.Overrides.Frozen = true
+			in.Engines = []EngineActuator{
+				{Gimbal: true, Thrust: in.Thrust / 2},
+				{Gimbal: !tc.fixed, Thrust: in.Thrust / 2},
+			}
+			a := VehicleAttitude{Config: DefaultAttitudeControl()}
+			a.Config.MaxGimbal = angle
+			a.Init(in.Target, in.Frame)
+			a.EngineGimbal = []EngineGimbalState{{Pitch: angle}, {Pitch: tc.secondPitch}}
+			a.integrate(0.01, in)
+			got := a.ThrustDirection().Scale(a.ResultantThrust(in.Thrust))
+			want := a.Orientation.Rotate(physics.Vec3{X: tc.wantX, Z: tc.wantZ}).Scale(in.Thrust)
+			if got.Sub(want).Norm() > 1e-6 || math.Abs(a.GimbalLossFactor()-tc.wantX) > 1e-12 {
+				t.Fatalf("сила %+v, ожидалась %+v, доля осевой тяги %.8f", got, want, a.GimbalLossFactor())
+			}
+
+			in.Thrust = 0
+			for i := range in.Engines {
+				in.Engines[i].Thrust = 0
+			}
+			a.integrate(0.01, in)
+			if a.EngineForce.Norm() != 0 || a.localThrustDirection().X != 1 || a.ResultantThrust(0) != 0 {
+				t.Errorf("после выключения сохранилась сила камер: %+v", a.EngineForce)
+			}
+		})
 	}
 }
 

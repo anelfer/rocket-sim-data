@@ -39,14 +39,24 @@ import (
 // оценка остаётся нижней границей потребного, а не завышением.
 // -----------------------------------------------------------------------------
 
-// ignitionPredictStep — шаг прогноза, с. Крупнее шага полёта: прогноз
-// отвечает на вопрос «хватит ли высоты», а не считает траекторию для
-// исполнения, и от секунды до касания ошибка порядка десятков метров —
-// заведомо мельче самой высоты розжига.
-const ignitionPredictStep = 1.0
+// Resolve the dwell timer and combustion transient before passing a
+// discrete shutdown schedule to G-FOLD.
+const ignitionPredictStep = 0.1
 
 // ignitionPredictLimit — предел числа шагов прогноза (четверть часа).
-const ignitionPredictLimit = 900
+const ignitionPredictLimit = int(900 / ignitionPredictStep)
+
+// The first-order response has the same missing impulse as a linear ramp
+// of duration boosterIgnitionLeadTime. Integrate the step analytically:
+// mean is used for velocity and propellant, end is the next initial state.
+func landingResponseStep(initial, demand, dt float64) (mean, end float64) {
+	if dt <= 0 {
+		return initial, initial
+	}
+	const tau = boosterIgnitionLeadTime / 2
+	change := (demand - initial) * -math.Expm1(-dt/tau)
+	return demand - change*tau/dt, initial + change
+}
 
 // ignitionAlignMax — предел времени, которое прогноз отводит на разворот
 // корпуса двигателями вперёд перед импульсом, с. Само время считается по
@@ -156,7 +166,7 @@ func (b *Booster) coastAngleOfAttack(nav orbit.NavState) float64 {
 	if ss := physics.Atmosphere(nav.Altitude).SoundSpeed; ss > 0 {
 		mach = nav.AirRelativeVelocity.Norm() / ss
 	}
-	return 180 - b.boosterCoastAoAOffset(nav, retrogradeGroundAttitude(nav), mach)
+	return 180 - b.coastTrimAngle(nav, mach)
 }
 
 // ignitionAlignDelay — сколько секунд прогноз обязан отдать даром на
@@ -188,11 +198,6 @@ func (b *Booster) ignitionAlignDelay(nav orbit.NavState) float64 {
 		return ignitionAlignMax
 	}
 	return physics.Clamp(2*math.Sqrt(theta/alpha), 0, ignitionAlignMax)
-}
-
-// perEngineAt — тяга одной камеры на заданной атмосфере, Н.
-func perEngineAt(stage vehicle.StageConfig, atm physics.AtmosphereState) float64 {
-	return vehicle.ThrustAtAltitude(stage, atm.Pressure)
 }
 
 // descentComponents раскладывает скорость относительно поверхности на
@@ -242,30 +247,36 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 	// предсказанным массе, скорости и высоте (см. landingIgnitionGroupFor).
 	groupIdx := 0
 	groupChosen := false
-	lastGroupChangeAt := math.Inf(-1)
+	dwell := 0.0
 	if b.landingPoweredPhase() && b.landingGroupIndex >= 0 &&
 		b.landingGroupIndex < len(landingEngineSequence) {
 		groupIdx = b.landingGroupIndex
 		groupChosen = true
-		lastGroupChangeAt = -b.landingGroupDwell
+		dwell = b.landingGroupDwell
 	}
 
 	out := landingPrediction{MinMargin: math.Inf(1)}
+	groups := landingEngineSequence
 	if groupChosen {
-		out.ArrivalGroup = landingEngineSequence[groupIdx]
+		// Cap the forecast by the live set. Later shutdowns cannot
+		// bring a failed chamber back or enlarge a selected pair.
+		groups = append([]int(nil), landingEngineSequence...)
+		live := b.propulsion.RunningEngines()
+		if live == 0 {
+			return out
+		}
+		for i := groupIdx; i < len(groups); i++ {
+			groups[i] = min(groups[i], live)
+		}
+		out.ArrivalGroup = groups[groupIdx]
 	}
 	travel := 0.0
 	burning := true
-	runUp := boosterIgnitionLeadTime
-	if b.landingPoweredPhase() {
-		runUp = 0
-	}
-
-	// applied — фактически достигнутая прогнозом тяга (м/с²). Выход камер
-	// на режим учитывается ниже через runUp. Отдельного фильтра команды тут
-	// нет: в полёте переход уже создают клапаны, инерция турбонасоса и
-	// давление камеры, поэтому второй фильтр был бы двойным запаздыванием.
+	// Continue the measured transient across the Coast → Landing change.
 	applied := 0.0
+	if b.landingPoweredPhase() {
+		applied = b.attitude.ResultantThrust(b.propulsion.TotalThrust) / math.Max(dry+fuel, 1)
+	}
 
 	// Прогноз о посадке имеет смысл только на снижении.
 	if vz <= 0 {
@@ -387,7 +398,6 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 			if !groupChosen {
 				groupChosen = true
 				groupIdx = landingIgnitionGroupFor(left, v, mass, perEngine, g, dragAcc)
-				lastGroupChangeAt = 0
 				out.ArrivalGroup = landingEngineSequence[groupIdx]
 			}
 
@@ -416,27 +426,31 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 			// полёте (updateLandingEngineGroup): потребная тяга ушла ниже
 			// минимума текущей группы, а следующая ещё успевает погасить
 			// скорость на оставшемся пути.
-			if groupIdx < len(landingEngineSequence)-1 &&
-				float64(i)*ignitionPredictStep-lastGroupChangeAt >= landingGroupDwellTime {
-				cur := float64(landingEngineSequence[groupIdx])
-				next := float64(landingEngineSequence[groupIdx+1])
-				if required < perEngine*cur*minThrottle && required <= perEngine*next {
-					// The next group must still stop before the catch plane.
-					aNext := perEngine*next/mass - gAlong + dragAcc
-					if aNext > 0 && landingStoppingDistance(v, aNext) <= path {
-						groupIdx++
-						lastGroupChangeAt = float64(i) * ignitionPredictStep
-					}
+			if groupIdx < len(landingEngineSequence)-1 {
+				cur := float64(groups[groupIdx])
+				next := float64(groups[groupIdx+1])
+				aNext := perEngine*next/mass - gAlong
+				// As in flight, demand must remain low continuously, and
+				// the next group must brake without relying on drag.
+				if required < perEngine*cur*minThrottle && required <= perEngine*next &&
+					aNext > 0 && landingStoppingDistance(v, aNext) <= path {
+					dwell += ignitionPredictStep
+				} else {
+					dwell = 0
+				}
+				if i > 0 && dwell >= landingGroupDwellTime {
+					groupIdx++
+					dwell = 0
 				}
 			}
 
-			if g := landingEngineSequence[groupIdx]; len(out.Schedule) == 0 ||
+			if g := groups[groupIdx]; len(out.Schedule) == 0 ||
 				out.Schedule[len(out.Schedule)-1] != g {
 				out.Schedule = append(out.Schedule, g)
 				out.ScheduleAt = append(out.ScheduleAt, float64(i)*ignitionPredictStep)
 			}
 
-			n := float64(landingEngineSequence[groupIdx])
+			n := float64(groups[groupIdx])
 			full := perEngine * n / mass
 
 			// Точка передачи управления: минимальная тяга группы стала
@@ -450,7 +464,7 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 				out.HandoverVertical = vz
 				out.HandoverHorizontal = vh
 				out.HandoverMass = mass
-				out.HandoverGroup = landingEngineSequence[groupIdx]
+				out.HandoverGroup = groups[groupIdx]
 			}
 
 			// Запас по тормозному пути на полной тяге текущей группы.
@@ -495,26 +509,9 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 				want = physics.Clamp(math.Max(need+gAlong, 0.78*full), floor, full)
 			}
 
-			// Выход на режим: пока камеры раскручиваются, тяга ниже
-			// номинала. Линейный рост от предела дросселирования — грубо,
-			// но честнее, чем считать полную тягу с первого мгновения.
-			frac := 1.0
-			if runUp > 0 {
-				frac = minThrottle + (1-minThrottle)*
-					(1-runUp/boosterIgnitionLeadTime)
-				runUp -= ignitionPredictStep
-				if runUp < 0 {
-					runUp = 0
-				}
-			}
-			// Команда — то, что просит закон; выход камер на режим действует
-			// через frac. Динамика работающего двигателя моделируется самим
-			// двигателем в полёте, а не дублируется ещё одним фильтром здесь.
-			command := want * frac
-			applied = command
-			thrustAcc = applied
-
-			flow := thrustAcc * mass / (stage.VacuumISP * physics.G0)
+			thrustAcc, applied = landingResponseStep(applied, want, ignitionPredictStep)
+			isp := stage.VacuumISP - (stage.VacuumISP-stage.SeaLevelISP)*physics.Clamp(atm.Pressure/physics.Atmosphere(0).Pressure, 0, 1)
+			flow := thrustAcc * mass / (isp * physics.G0)
 			fuel -= flow * ignitionPredictStep
 			if fuel < 0 {
 				fuel = 0
@@ -533,12 +530,13 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 		// (vz, vh)/v при скорости (vh, −vz). Нос на пассивном участке
 		// отклонён к зениту, значит подъёмная сила идёт против этой нормали
 		// — к земле (см. openLoopBodyAxis).
+		prevVz := vz
 		vz += (g - brake*vz/v + liftAcc*vh/v) * ignitionPredictStep
 		vh += (-brake*vh/v - liftAcc*vz/v) * ignitionPredictStep
 		if vh < 0 {
 			vh = 0
 		}
-		alt -= vz * ignitionPredictStep
+		alt -= 0.5 * (prevVz + vz) * ignitionPredictStep
 
 		if vz <= 0 {
 			if !burning {

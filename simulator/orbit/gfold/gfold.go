@@ -90,6 +90,11 @@ type Vehicle struct {
 	// instead of clipping a wide-angle solution only during execution.
 	ThetaMaxNodes []float64
 
+	// Optional first-order direction slew constraint for the refinement
+	// pass. The reference is acceleration in m/s², in the landing frame.
+	SlewReference []physics.Vec3
+	SlewRate      float64 // rad/s
+
 	// PointAxis — опорное направление для ограничения на угол тяги, в осях
 	// посадочной системы (обычно вертикаль (0,0,1)).
 	PointAxis physics.Vec3
@@ -286,9 +291,8 @@ type Trajectory struct {
 func (t *Trajectory) TimeOfFlight() float64 { return float64(t.Nodes) * t.Step }
 
 // Command возвращает опорное ускорение, положение и скорость в момент
-// времени since (секунд от начала траектории) линейным восполнением между
-// узлами — тем же самым, на котором траектория и решалась (FOH), так что
-// это не приближение решения, а само решение в промежуточной точке.
+// времени since (секунд от начала траектории). Между узлами линейно
+// меняется ускорение, скорость квадратична, а положение кубично.
 //
 // За пределами траектории возвращаются значения крайних узлов: наведение,
 // пережившее собственное расчётное время полёта, обязано продолжать
@@ -306,12 +310,16 @@ func (t *Trajectory) Command(since float64) (accel, position, velocity physics.V
 		return t.Accel[last], t.Position[last], t.Velocity[last]
 	}
 	frac := since/t.Step - float64(idx)
-	lerp := func(a, b physics.Vec3) physics.Vec3 {
-		return a.Add(b.Sub(a).Scale(frac))
-	}
-	return lerp(t.Accel[idx], t.Accel[idx+1]),
-		lerp(t.Position[idx], t.Position[idx+1]),
-		lerp(t.Velocity[idx], t.Velocity[idx+1])
+	accel = t.Accel[idx].Add(t.Accel[idx+1].Sub(t.Accel[idx]).Scale(frac))
+	// Эрмитова интерполяция сохраняет обе граничные скорости и учитывает
+	// гравитацию и переменные внешние силы, уже включённые в узлы.
+	p0, v0, v1 := t.Position[idx], t.Velocity[idx], t.Velocity[idx+1]
+	dp := t.Position[idx+1].Sub(p0)
+	c2 := dp.Scale(3).Sub(v0.Scale(2).Add(v1).Scale(t.Step))
+	c3 := v0.Add(v1).Scale(t.Step).Sub(dp.Scale(2))
+	position = p0.Add(v0.Scale(frac * t.Step)).Add(c2.Add(c3.Scale(frac)).Scale(frac * frac))
+	velocity = v0.Add(c2.Scale(2).Add(c3.Scale(3 * frac)).Scale(frac / t.Step))
+	return accel, position, velocity
 }
 
 // MassAt возвращает запланированную массу в момент since, кг.

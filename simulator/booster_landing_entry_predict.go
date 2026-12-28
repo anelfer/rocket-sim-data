@@ -7,50 +7,12 @@ import (
 	"rocketTelemetrySim/simulator/physics"
 )
 
-// -----------------------------------------------------------------------------
-// Stage 4.21 — V1a: attitude-aware coast-to-ignition predictor.
-//
-// The oracle experiment (Stage 4.20) proved the fixed-AoA model inside
-// predictCoastIntercept is the dominant source of the ignition-state velocity
-// error (fixed Δv routinely 60-100 m/s, oracle Δv a stable ~5 m/s once real
-// recorded attitude replaces the fixed offset). But the oracle can only run
-// AFTER the fact, replaying attitude that has already happened — it cannot
-// drive live guidance.
-//
-// predictLandingIgnitionStateV1 is the live counterpart: instead of looking
-// up recorded history, it carries its own Q/Omega forward through the SAME
-// reference-governor/PD attitude law that actually flies the booster on
-// Coast (boosterCoastTarget's retrograde+lean target, advanceReference's
-// governor, the small-angle PD), reusing predictCoastInterceptWithAttitude's
-// attitudeOverride hook exactly as the oracle does — the position/velocity/
-// gravity/drag/lift integration is untouched, only the attitude feeding it
-// is now dynamic instead of a fixed scalar.
-//
-// Explicit simplifications (V1a, not V2 — see the discussion this was
-// requested from):
-//   - The actuator is a clamped PD→angular-accel→Euler integration, not the
-//     real per-fin AllocateForceTorque solve. "Available authority" is the
-//     same coastOffsetAuthority/PitchAuthority READ-ONLY query the live
-//     controller itself consults, not a separate guess, but no fin
-//     deflection/rate state is modeled yet.
-//   - The predicted miss/lean demand this closure targets is a LOCAL,
-//     non-recursive ballistic extrapolation of the closure's OWN evolving
-//     position/velocity (landingEntryLeanDemand/landingEntryLeanDir below) —
-//     deliberately NOT b.plan (updateLandingPlan) and NOT another call into
-//     predictCoastIntercept/predictLanding: either would make this predictor
-//     call back into the very prediction chain it is inside of.
-//   - Mass is frozen (Coast is unpowered — no propellant burn to model).
-//
-// This predictor is NOT yet wired into any live guidance (coastOffsetDemand
-// or updateCoastLateralGuidance) — Step 1 of the requested order is only to
-// validate it shadow-run against the same fixed/oracle comparison already in
-// logIgnitionPredictorValidation.
-// -----------------------------------------------------------------------------
+// V1 is a diagnostic coast-to-ignition predictor. Its reduced attitude
+// model uses a local ballistic miss, static fin authority and a clamped PD
+// response. The live controller instead follows a lateral acceleration
+// command on the small-angle branch of the force curve.
 
-// landingEntryLeanDemand is coastOffsetDemand's q·Cdc·A·sin²θ = 4·miss/t²
-// solve, parametrized by a LOCALLY known miss magnitude and time instead of
-// b.plan.PredictedMiss/MissTime — see the package doc above for why this
-// predictor cannot read the live plan.
+// landingEntryLeanDemand solves q·Cdc·A·sin²θ = mass·4·miss/t² for V1.
 func (b *Booster) landingEntryLeanDemand(missNorm, t, dynamicPressure float64) float64 {
 	if !(missNorm > 0) || !(t > 0) || dynamicPressure <= 0 {
 		return 0
@@ -76,12 +38,11 @@ func (b *Booster) landingEntryLeanDemand(missNorm, t, dynamicPressure float64) f
 	return offset
 }
 
-// landingEntryLeanDir is coastLeanDir's projection (nose leans TOWARD the
-// miss vector, only the component perpendicular to retro does anything),
-// parametrized by a locally computed miss vector instead of
-// b.plan.MissEast/MissNorth.
+const coastMissDeadband = 1.0 // metres, diagnostic V1 only
+
+// V1 leans the nose towards the projected miss vector.
 func landingEntryLeanDir(missVec, retro physics.Vec3) physics.Vec3 {
-	if missVec.Norm() < coastMissDeadband {
+	if !missVec.IsFinite() || missVec.Norm() < coastMissDeadband {
 		return physics.Vec3{}
 	}
 	lean := missVec.Sub(retro.Scale(missVec.Dot(retro)))
@@ -282,42 +243,12 @@ func (b *Booster) commandReplayPredictCoastIntercept(snapshotAt float64, nav orb
 	return b.predictCoastInterceptWithAttitude(nav, targetAltitude, 0, 0, sim)
 }
 
-// v1PredictCoastIntercept runs predictCoastInterceptWithAttitude with the
-// V1a closure, seeded from the EXPLICIT attitude/governor state given
-// (seedQ etc.) at snapshotAt — separated from predictLandingIgnitionStateV1
-// so logIgnitionPredictorValidation can re-run it retrospectively from an
-// earlier recorded snapshot's OWN attitude state, not whatever the body is
-// doing now, exactly as it already does for the oracle.
+// v1PredictCoastIntercept lets logIgnitionPredictorValidation replay the
+// V1a forecast with the attitude and governor state recorded at snapshotAt.
 func (b *Booster) v1PredictCoastIntercept(snapshotAt float64, nav orbit.NavState, targetAltitude float64,
 	seedQ physics.Quaternion, seedOmega, seedCommandedDir physics.Vec3, seedCommandedRate float64,
 ) (returnIntercept, bool) {
 	sim := b.newLandingEntryAttitudeSim(b.landingAimPoint(), snapshotAt,
 		seedQ, seedOmega, seedCommandedDir, seedCommandedRate)
 	return b.predictCoastInterceptWithAttitude(nav, targetAltitude, 0, 0, sim)
-}
-
-// predictLandingIgnitionStateV1 is predictLandingIgnitionState's V1a
-// counterpart: same ignition altitude/horizon search (unchanged — Step 1
-// deliberately does not touch ignition timing, see package doc), but the
-// forward integration's attitude comes from newLandingEntryAttitudeSim,
-// seeded from the REAL current attitude/governor state, instead of the
-// fixed-offset model. Not wired into any live guidance yet — see
-// logIgnitionPredictorValidation for the shadow-run comparison this exists
-// to feed.
-func (b *Booster) predictLandingIgnitionStateV1(nav orbit.NavState) (posErr, velErr physics.Vec3, tgo float64, ok bool) {
-	ignitionAlt, feasible := b.landingBurnIgnitionAltitudePredicted(nav)
-	if !feasible {
-		return physics.Vec3{}, physics.Vec3{}, 0, false
-	}
-	commandedDir := b.coastCommandedDir
-	if commandedDir == (physics.Vec3{}) {
-		commandedDir = b.attitude.Orientation.Rotate(physics.Vec3{X: 1})
-	}
-	intercept, found := b.v1PredictCoastIntercept(b.elapsed, nav, ignitionAlt,
-		b.attitude.Orientation, b.attitude.Omega, commandedDir, b.coastCommandedRate)
-	if !found {
-		return physics.Vec3{}, physics.Vec3{}, 0, false
-	}
-	posErr, velErr = b.interceptToIgnitionState(intercept, b.elapsed, nav.Frame)
-	return posErr, velErr, intercept.FlightTime, true
 }

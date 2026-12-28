@@ -3,6 +3,7 @@ package simulator
 import (
 	"testing"
 
+	"rocketTelemetrySim/simulator/orbit"
 	"rocketTelemetrySim/simulator/vehicle"
 )
 
@@ -24,30 +25,37 @@ func TestMECOFiresWithinSensorTolerance(t *testing.T) {
 	// по остатку заведомо срабатывает первым (раньше цели по скорости и
 	// высоте), и тест не зависит от того, какой профиль полёта выбран
 	// по умолчанию и на каком запасе топлива тот в норме завершается.
-	sim.mu.Lock()
 	sim.Config.FirstStage.FuelReserve = sim.state.FuelMass * 0.98
-	reserve := sim.Config.FirstStage.FuelReserve
 	step := sim.Time.Step
-	sim.mu.Unlock()
 
 	trueCrossingTime, sensedCrossingTime := -1.0, -1.0
 
 	for i := 0; i < 20000; i++ {
-		sim.mu.Lock()
-		sim.step(step)
+		// Резерв задан на момент отделения. До выключения основной группы
+		// к нему добавляются расход за время задержки датчика и горячего
+		// разделения. Порог надо снять до изменения состава работающих камер.
+		threshold := sim.mecoReserveThreshold()
 		trueFuel := sim.state.FuelMass
-		sensedFuel := sim.sensedFuelMass
 		elapsed := sim.elapsed
-		sim.mu.Unlock()
+		sim.step(step)
 
-		if trueCrossingTime < 0 && trueFuel <= reserve {
+		if trueCrossingTime < 0 && trueFuel <= threshold {
 			trueCrossingTime = elapsed
 		}
-		if sensedCrossingTime < 0 && sensedFuel <= reserve {
+		// Датчик снимает показание в начале шага, до обновления фазы.
+		if sim.sensedFuelMass <= threshold {
 			sensedCrossingTime = elapsed
-		}
-		if trueCrossingTime >= 0 && sensedCrossingTime >= 0 {
+			if sim.phase != orbit.PhaseCoast1 || sim.mecoTime != elapsed {
+				t.Fatalf("показание пересекло порог на T+%.2f с, фаза %s, MECO T+%.2f с",
+					elapsed, sim.phase, sim.mecoTime)
+			}
+			if threshold <= sim.Config.FirstStage.FuelReserve {
+				t.Fatal("MECO не учёл запаздывание датчика и расход при горячем разделении")
+			}
 			break
+		}
+		if sim.phase != orbit.PhaseFirstStage {
+			t.Fatalf("первая ступень выключилась раньше порога на T+%.2f с", elapsed)
 		}
 	}
 

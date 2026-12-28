@@ -2,19 +2,31 @@
 .git
 .gitignore
 
-# IDE
+# Local settings
 .idea
 .vscode
+.claude
+.codex
+.DS_Store
 *.swp
 *.swo
 
+# Local builds and telemetry exports
+rocket-simulator
+*.test
+*.out
+trajectory.json
+prometheus-data/
+grafana-data/
+
 # Docker
-docker-compose.yml
+docker-compose*.yml
 Dockerfile
 .dockerignore
 
 # Documentation
 *.md
+docs/
 images/
 
 # Grafana & Prometheus
