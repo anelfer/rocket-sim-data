@@ -668,6 +668,7 @@ func (t Telemetry) Publish() {
 			Tilt:                          b.Tilt,
 
 			GfoldStatus:        gfoldStatusCode(b.GfoldStatus),
+			GfoldPlanActive:    b.GfoldPlanActive,
 			GuidanceSource:     boosterGuidanceSourceCode(b.GuidanceSource),
 			GfoldCommandDelta:  b.GfoldCommandDelta.Value(),
 			GfoldSolves:        float64(b.GfoldSolves),
@@ -881,6 +882,8 @@ func boosterGuidanceSourceCode(source string) float64 {
 		return 1
 	case "fallback":
 		return 0
+	case "capture":
+		return 2
 	default:
 		return math.NaN()
 	}

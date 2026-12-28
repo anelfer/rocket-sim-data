@@ -153,24 +153,6 @@ func (b *Booster) landingIgnitionGroup(nav orbit.NavState) int {
 	return 0
 }
 
-// landingIgnitionGroupFor находит наименьшую группу, которой хватает
-// высоты для торможения в прогнозируемом состоянии.
-func landingIgnitionGroupFor(alt, speed, mass, perEngine, g, drag float64) int {
-	if mass <= 0 || perEngine <= 0 {
-		return 0
-	}
-	for i := len(landingEngineSequence) - 1; i > 0; i-- {
-		aMax := perEngine*float64(landingEngineSequence[i])/mass - g + drag
-		if aMax <= 0 {
-			continue
-		}
-		if landingStoppingDistance(speed, aMax) <= alt*landingPlanFraction {
-			return i
-		}
-	}
-	return 0
-}
-
 // Effective linear rise interval for landing ignition. Its impulse deficit
 // is half this interval. The engine flameout grace period is unrelated.
 const boosterIgnitionLeadTime = 0.5
@@ -638,6 +620,10 @@ type Booster struct {
 	// которое акселерометр не чувствует по определению. Идёт в счисление
 	// навигационного фильтра (см. updateNavigation).
 	apparentAccel physics.Vec3
+
+	// Shared by the coast forecast and first powered G-FOLD update.
+	startup          *landingStartup
+	landingIgnitedAt float64
 
 	// ignitionAltCached/At/Valid — прогнозная высота розжига посадочного
 	// импульса и когда она посчитана (см. booster_ignition.go). Прогноз
@@ -3242,7 +3228,7 @@ func (b *Booster) updateLandingEngineGroup(nav orbit.NavState, dt float64) {
 	aMaxNext := perEngine*float64(next)/mass - g
 	marginNext := b.landingStoppingMargin(nav, aMaxNext)
 	if gfoldActive && b.gfoldUsesCaptureGate() {
-		aGateNext := 0.78*perEngine*float64(next)*math.Cos(22*physics.DegToRad)/mass - g
+		aGateNext := landingGroupBrake(perEngine/mass, next, g)
 		heightToGate := b.landingStoppingHeight(nav.Altitude) - captureBrakingHeight
 		stopDistToGate := 0.0
 		if descent > captureHandoverDescentSpeed {
@@ -3525,7 +3511,13 @@ func (b *Booster) stepReturn(dt float64, elapsed float64, wind env.WindModel, de
 	b.predictionWind = wind
 	b.predictionDensityFactor = densityFactor
 
+	// Build the cold-start table once the close-range coast forecast starts.
+	// Refresh at restart with the current inlet conditions and flight step.
 	altitude := b.state.Altitude()
+	if b.phase == BoosterCoast && altitude <= lateralForecastTop && b.state.RadialVelocity() < 0 &&
+		(b.startup == nil || b.startup.dt != dt) {
+		b.startup = b.newLandingStartup(dt)
+	}
 	windVel := b.windVelocity(wind, altitude)
 	// The state below is still at the start of the integration step.
 	nav := orbit.NewNavState(b.state.Position, b.state.Velocity, windVel,
@@ -3878,6 +3870,8 @@ func (b *Booster) updatePhase(nav orbit.NavState, dt float64) {
 			// бюджетом ориентации, см. ventGas).
 			b.propulsion.FuelTank.Settled = 1
 			b.propulsion.OxTank.Settled = 1
+			b.landingIgnitedAt = b.elapsed
+			b.startup = b.newLandingStartup(dt)
 
 			lo, hi, _ := b.gfoldIgnitionBand(nav)
 			log.Printf("🔥 Посадочный импульс бустера на T+%.1f с: "+
@@ -4340,6 +4334,8 @@ func (b *Booster) landingBurnTarget(nav orbit.NavState, dt float64) (physics.Qua
 		}
 	}
 
+	natural = b.brakeLandingRotation(natural, b.catchAltitude(nav.Altitude))
+
 	if b.captureApproachActive() {
 		if b.attitude.Config.Bandwidth < 1.18 || b.attitude.Config.Damping < 1.05 {
 			b.attitude.Config.Bandwidth = 1.18
@@ -4581,6 +4577,7 @@ func (b *Booster) boosterCoastTarget(nav orbit.NavState, dt float64) (physics.Qu
 		natural = natural.Scale(math.Cos(angle)).Add(lean.Scale(math.Sin(angle))).Unit()
 	}
 
+	natural = b.approachDirection(nav, natural)
 	if b.coastCommandedDir == (physics.Vec3{}) {
 		// Ещё не инициализирован (защита; updatePhase всегда успевает
 		// это сделать раньше первого вызова на Coast) — цель без профиля,
@@ -5779,6 +5776,11 @@ type BoosterTelemetry struct {
 	// прийти в цель невозможно; failed — решатель не сошёлся (это НЕ то
 	// же самое, что infeasible, см. gfold.Status).
 	GfoldStatus string `json:"gfoldStatus,omitempty"`
+	// A previous trajectory can remain usable after an unsuccessful replan.
+	GfoldPlanActive        bool   `json:"gfoldPlanActive"`
+	GfoldLastFailureReason string `json:"gfoldLastFailureReason,omitempty"`
+	GfoldSolverStatus      string `json:"gfoldSolverStatus,omitempty"`
+	GfoldSolveStage        string `json:"gfoldSolveStage,omitempty"`
 	// GuidanceSource describes which law actually drives attitude and throttle.
 	// G-FOLD's plan miss is not a measure of execution accuracy by itself.
 	GuidanceSource         string `json:"landingGuidanceSource,omitempty"`
@@ -6167,6 +6169,10 @@ func boosterTelemetry(b *Booster, elapsed float64) *BoosterTelemetry {
 		CoastLeanApplied:   Float(b.coastLeanApplied),
 
 		GfoldStatus:                gfoldStatusString(b),
+		GfoldPlanActive:            b.gfoldCommandUsable(),
+		GfoldLastFailureReason:     b.gfold.lastFailureReason,
+		GfoldSolverStatus:          b.gfold.solverStatus,
+		GfoldSolveStage:            b.gfold.solveStage,
 		GuidanceSource:             b.landingGuidanceSource,
 		GuidanceFallbackReason:     b.landingFallbackReason,
 		GfoldCommandDelta:          Float(b.gfoldCommandDelta()),

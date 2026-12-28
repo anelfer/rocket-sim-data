@@ -477,16 +477,8 @@ type PropulsionEnvironment struct {
 	Overrides control.Overrides
 }
 
-// Update продвигает состояние установки на dt секунд.
-//
-// Порядок расчёта следует причинной цепочке: сначала условия на входе насосов
-// определяются состоянием баков, затем работают двигатели, и только потом
-// из фактического расхода вычитается масса компонентов.
-func (s *PropulsionSystem) Update(dt, throttle float64, env PropulsionEnvironment) {
-	if dt <= 0 {
-		return
-	}
-
+// engineInput считывает условия подачи без изменения состояния баков.
+func (s *PropulsionSystem) engineInput(throttle float64, env PropulsionEnvironment) propulsion.EngineInput {
 	fuel := s.FuelTank
 	ox := s.OxTank
 	ov := env.Overrides
@@ -503,7 +495,7 @@ func (s *PropulsionSystem) Update(dt, throttle float64, env PropulsionEnvironmen
 		oxInlet = 0
 	}
 
-	in := propulsion.EngineInput{
+	return propulsion.EngineInput{
 		Throttle:          throttle,
 		AmbientPressure:   env.AmbientPressure,
 		FuelInletPressure: fuelInlet,
@@ -522,6 +514,21 @@ func (s *PropulsionSystem) Update(dt, throttle float64, env PropulsionEnvironmen
 		MixtureTrim:       s.MixtureTrim * s.utilizationTrim(),
 		CoolingValve:      s.CoolingValve,
 	}
+}
+
+// Update продвигает состояние установки на dt секунд.
+//
+// Порядок расчёта следует причинной цепочке: сначала условия на входе насосов
+// определяются состоянием баков, затем работают двигатели, и только потом
+// из фактического расхода вычитается масса компонентов.
+func (s *PropulsionSystem) Update(dt, throttle float64, env PropulsionEnvironment) {
+	if dt <= 0 {
+		return
+	}
+
+	fuel, ox := s.FuelTank, s.OxTank
+	ov := env.Overrides
+	in := s.engineInput(throttle, env)
 
 	// Компенсация отказа двигателя.
 	//

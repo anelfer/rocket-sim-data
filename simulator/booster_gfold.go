@@ -106,10 +106,6 @@ const (
 // самого аппарата.
 const gfoldTouchdownTolerance = 0.5
 
-// gfoldCatchDescentSpeed keeps margin below the tower's hard vertical-speed
-// limit while still crossing the catch plane with the engines lit.
-const gfoldCatchDescentSpeed = 1.0
-
 // gfoldDescentMargin is retained for the engine-group handover predictor: the
 // next group should be able to descend with margin before it is selected.
 const gfoldDescentMargin = 0.9
@@ -184,6 +180,8 @@ type gfoldGuidance struct {
 	solverFailed      int
 	missRejected      int
 	lastFailureReason string
+	solverStatus      string
+	solveStage        string
 	miss              float64
 	slack             float64
 	timeOfFlig        float64
@@ -295,17 +293,21 @@ func (b *Booster) newLandingFrame() landingFrame {
 func (b *Booster) gfoldTargetVelocity(nav orbit.NavState, f landingFrame) physics.Vec3 {
 	if b.gfoldUsesCaptureGate() {
 		velocity := b.gateHorizontalVelocity(f)
-		vGateZ := captureHandoverDescentSpeed
-		if b.catchAltitude(nav.Altitude) < 220.0 {
-			vGateZ = fastGateDescent
-		}
+		vGateZ := gateDescentSpeed(b.catchAltitude(nav.Altitude))
 		if curDescent := -nav.RadialVelocity; curDescent > 0 && curDescent < vGateZ {
 			vGateZ = physics.Clamp(curDescent*0.95, 12.0, vGateZ)
 		}
 		velocity.Z = -vGateZ
 		return velocity
 	}
-	return physics.Vec3{Z: -gfoldCatchDescentSpeed}
+	return physics.Vec3{Z: -captureTouchdownSpeed}
+}
+
+// Start the transition two braking heights before the gate, with zero
+// slope at each end. A replan should not see a step in terminal velocity.
+func gateDescentSpeed(height float64) float64 {
+	w := 1 - smoothstep(captureBrakingHeight, 3*captureBrakingHeight, height)
+	return captureHandoverDescentSpeed + (fastGateDescent-captureHandoverDescentSpeed)*w
 }
 
 func (b *Booster) gateHorizontalVelocity(f landingFrame) physics.Vec3 {
@@ -441,7 +443,7 @@ func (b *Booster) gfoldVehicle(nav orbit.NavState, engines, nodes int,
 	// each command; any different handover causes an immediate replan.
 	rho1 := make([]float64, nodes+1)
 	rho2 := make([]float64, nodes+1)
-	thetaMax := b.gfoldTilt(nav, indices)
+	thetaMax := b.landingPointingLimit(nav, indices)
 	q0 := 0.5 * physics.Atmosphere(nav.Altitude).Density * b.returnDensityFactor() * nav.AirRelativeVelocity.Dot(nav.AirRelativeVelocity)
 	sinTheta0 := math.Sin(thetaMax)
 	thetaNodes := make([]float64, nodes+1)
@@ -731,14 +733,101 @@ func resampleReference(prev *gfold.Trajectory, since float64, nodes int, step fl
 func (b *Booster) gfoldSolve(nav orbit.NavState, engines int, indices []int,
 	timeToGo float64, wide bool) *gfold.Trajectory {
 
+	traj := b.gfoldGrid(nav, engines, indices, timeToGo, wide, nominalGrid)
+	if !b.landingPoweredPhase() || acceptableLanding(*traj, b.gfoldAcceptanceTolerance()) {
+		return traj
+	}
+	// All retries belong to this request. Preserve the original diagnostic
+	// if none of the alternate discretisations yields an executable plan.
+	stage := b.gfold.solveStage
+	if engines > b.terminalLandingEngineCount() {
+		// The nominal engine shutdown can lie between two grid nodes.
+		alt := b.gfoldGrid(nav, engines, indices, timeToGo, wide, delayedGrid)
+		if acceptableLanding(*alt, b.gfoldAcceptanceTolerance()) {
+			return alt
+		}
+	} else if b.catchAltitude(nav.Altitude) <= 3*captureBrakingHeight {
+		for _, grid := range []landingGrid{brakingGrid, continuationGrid} {
+			if grid == continuationGrid {
+				prev := b.gfold.traj
+				if prev == nil || prev.Status != gfold.StatusOptimal {
+					continue
+				}
+				timeToGo = prev.TimeOfFlight() - (b.elapsed - b.gfold.solvedAt)
+				if timeToGo <= 0 {
+					continue
+				}
+			}
+			alt := b.gfoldGrid(nav, engines, indices, timeToGo, false, grid)
+			if acceptableLanding(*alt, b.gfoldAcceptanceTolerance()) {
+				return alt
+			}
+		}
+	}
+	b.gfold.solveStage = stage
+	return traj
+}
+
+type landingGrid int
+
+const (
+	nominalGrid landingGrid = iota
+	delayedGrid
+	brakingGrid
+	continuationGrid
+)
+
+// A quarter-second grid can miss the entire feasible interval near the
+// gate. Align a node with the constant-deceleration crossing time, or with
+// the remaining duration of the live plan. Both passes solve from the
+// current navigation state and retain the same terminal constraints.
+func (grid landingGrid) timing(st gfold.State, target physics.Vec3, hint float64) (duration, step float64) {
+	if grid != brakingGrid && grid != continuationGrid {
+		return hint, gfoldStep(hint)
+	}
+	if grid == brakingGrid && st.Position.Z > 0 && st.Velocity.Z < 0 && target.Z < 0 {
+		hint = 2 * st.Position.Z / (-st.Velocity.Z - target.Z)
+	}
+	if hint <= 0 {
+		return hint, gfoldStep(hint)
+	}
+	hint = math.Min(hint, gfoldMaxStep*gfoldNodes)
+	return hint, hint / physics.Clamp(math.Ceil(hint/gfoldMinStep), 4, gfoldNodes)
+}
+
+func (b *Booster) gfoldGrid(nav orbit.NavState, engines int, indices []int, timeToGo float64, wide bool, grid landingGrid) *gfold.Trajectory {
+
 	frame := b.newLandingFrame()
 	st := b.gfoldState(nav, frame)
-	if b.landingPoweredPhase() && math.Hypot(st.Position.X, st.Position.Y) > 750.0 {
-		b.gfold.wideDivert = true
-	}
 	gravity := frame.gfoldGravity()
 
-	step := gfoldStep(timeToGo)
+	mass := nav.Mass
+	if mass <= 0 {
+		mass = b.dryMass() + b.sensedFuelMass
+	}
+	predictedGroups := b.predictLanding(nav, nav.Altitude, 180, 0)
+	start := b.elapsed
+	prefix := b.startupTrajectory(frame, st, mass, engines, gravity)
+	if prefix != nil {
+		n := prefix.Nodes
+		st = gfold.State{Position: prefix.Position[n], Velocity: prefix.Velocity[n]}
+		mass = prefix.Mass[n]
+		nav.Mass = mass
+		start += prefix.TimeOfFlight()
+		timeToGo = math.Max(timeToGo-prefix.TimeOfFlight(), 0)
+		for i := range predictedGroups.ScheduleAt {
+			predictedGroups.ScheduleAt[i] -= prefix.TimeOfFlight()
+		}
+	}
+
+	targetVel := b.gfoldTargetVelocity(nav, frame)
+	dense := grid == brakingGrid || grid == continuationGrid
+	timeToGo, step := grid.timing(st, targetVel, timeToGo)
+	if grid == delayedGrid {
+		for i := 1; i < len(predictedGroups.ScheduleAt); i++ {
+			predictedGroups.ScheduleAt[i] += step
+		}
+	}
 	center := int(math.Round(timeToGo / step))
 	if center < 4 {
 		center = 4
@@ -748,11 +837,13 @@ func (b *Booster) gfoldSolve(nav orbit.NavState, engines int, indices []int,
 	opts := gfold.PlanOptions{Coarse: 3, Refine: 2}
 	wideOpts := gfold.PlanOptions{MinNodes: 4, MaxNodes: 3 * gfoldNodes, Coarse: 8, Refine: 5}
 	slewMinNodes := 4
-	if b.landingPoweredPhase() {
-		targetVel := b.gfoldTargetVelocity(nav, frame)
+	if b.landingPoweredPhase() && !dense {
 		zGate := math.Max(st.Position.Z, 0)
 		const aSmoothLat = 3.6
-		tMinLat := math.Max(
+		// Matching velocity in the moving reference gives a preferred
+		// turn duration. It is not a lower bound for crossing a fixed gate
+		// at nonzero velocity. Never use it to crop the terminal retries.
+		turnTime := math.Max(
 			pontryaginMinTime1D(st.Position.X, st.Velocity.X-targetVel.X, aSmoothLat),
 			pontryaginMinTime1D(st.Position.Y, st.Velocity.Y-targetVel.Y, aSmoothLat),
 		)
@@ -765,8 +856,13 @@ func (b *Booster) gfoldSolve(nav orbit.NavState, engines int, indices []int,
 			kinPad = 0.6
 		}
 		maxKinematicToF := math.Min(15.5, kinScale*(zGate/math.Max(vAvgVert, 11.0))+kinPad)
-		minSlewToF := math.Min(maxKinematicToF, math.Max(tMinLat, zGate/116.0))
+		minSlewToF := math.Min(maxKinematicToF, math.Max(turnTime, zGate/116.0))
 		slewMinNodes = max(4, min(wideOpts.MaxNodes-2, int(math.Ceil(minSlewToF/step))))
+	}
+	// Near the carriage, sample densely around the braking time
+	// before widening. The previous gate plan has a different origin.
+	if b.captureApproachActive() {
+		wide = false
 	}
 	briskPoweredSearch := false
 	retryWide := !wide && b.landingPoweredPhase()
@@ -781,7 +877,7 @@ func (b *Booster) gfoldSolve(nav orbit.NavState, engines int, indices []int,
 			opts = wideOpts
 			lo, hi = opts.MinNodes, opts.MaxNodes
 		}
-	} else if b.landingPoweredPhase() && lo < slewMinNodes {
+	} else if !dense && b.landingPoweredPhase() && lo < slewMinNodes {
 		lo = slewMinNodes
 		if hi < lo+2 {
 			hi = lo + 2
@@ -792,17 +888,11 @@ func (b *Booster) gfoldSolve(nav orbit.NavState, engines int, indices []int,
 	}
 	opts.MinNodes, opts.MaxNodes = lo, hi
 	refNodes := hi
-	if retryWide || briskPoweredSearch {
+	if !dense && (retryWide || briskPoweredSearch) {
 		// All tested horizons need thrust bounds and aerodynamic bias for
 		// every node. Short arrays silently invalidated longer trials.
 		refNodes = max(hi, wideOpts.MaxNodes)
 	}
-
-	mass := nav.Mass
-	if mass <= 0 {
-		mass = b.dryMass() + b.sensedFuelMass
-	}
-	predictedGroups := b.predictLanding(nav, nav.Altitude, 180, 0)
 
 	// Only a live previous trajectory is useful for freezing drag and inertial
 	// terms. Beyond its end Command holds the terminal node fixed, which is no
@@ -812,9 +902,9 @@ func (b *Booster) gfoldSolve(nav orbit.NavState, engines int, indices []int,
 	var refMass []float64
 	prev := b.gfold.traj
 	alive := prev != nil && prev.Status == gfold.StatusOptimal &&
-		b.elapsed-b.gfold.solvedAt <= prev.TimeOfFlight()
+		start-b.gfold.solvedAt <= prev.TimeOfFlight()
 	if alive {
-		refPos, refVel, refMass = resampleReference(prev, b.elapsed-b.gfold.solvedAt, refNodes, step)
+		refPos, refVel, refMass = resampleReference(prev, start-b.gfold.solvedAt, refNodes, step)
 	} else {
 		per := vehicle.ThrustAtAltitude(b.Config.FirstStage, physics.Atmosphere(nav.Altitude).Pressure)
 		isp := b.Config.FirstStage.VacuumISP
@@ -825,7 +915,7 @@ func (b *Booster) gfoldSolve(nav orbit.NavState, engines int, indices []int,
 	// The independent landing predictor fixes the future group schedule
 	// before optimisation; its forecast never reads the convex solution.
 
-	air := b.gfoldAirVelocity(frame, refPos, refVel, step)
+	air := b.gfoldAirVelocityAt(frame, refPos, refVel, step, start)
 	setup := gfold.Setup{
 		Vehicle: b.gfoldVehicle(nav, engines, refNodes,
 			altitudesOf(refPos, b.gfoldAimPoint().Altitude), air, indices,
@@ -833,89 +923,134 @@ func (b *Booster) gfoldSolve(nav orbit.NavState, engines int, indices []int,
 		State:          st,
 		Gravity:        gravity,
 		Bias:           b.gfoldBias(frame, refPos, refVel, air, refMass),
-		TargetVelocity: b.gfoldTargetVelocity(nav, frame),
+		TargetVelocity: targetVel,
 		Step:           step,
 	}
 
-	// Постановка: пока площадка достижима — точное попадание с минимумом
-	// топлива (это и есть G-FOLD в своём прямом назначении: дальний увод к
-	// заданной точке за минимальный расход). Как только достижимость
-	// теряется — мягкая посадка со свободной точкой касания.
-	//
-	// Промежуточная постановка «минимум промаха» в замкнутом контуре не
-	// используется намеренно: разбор — у gfold.Objective.
+	// A vertical reference gives a first-order slew bound before
+	// choosing a horizon on the final approach. The refinement below
+	// then linearises about the actual candidate, including its throttle.
+	nearGate := b.gfoldUsesCaptureGate() && engines <= b.terminalLandingEngineCount() &&
+		st.Position.Z <= 2*captureBrakingHeight
+	if b.captureApproachActive() || nearGate {
+		if response, ok := b.landingResponse(frame); ok {
+			mean := gravity.Norm() + (setup.TargetVelocity.Z-st.Velocity.Z)/math.Max(timeToGo, step)
+			setup.SlewReference = make([]physics.Vec3, refNodes+1)
+			for i := range setup.SlewReference {
+				setup.SlewReference[i].Z = mean
+			}
+			setup.SlewRate = response.slewLimit(mean, b.referenceAngularAccel())
+		}
+	}
+
+	// A base solution is a reference for the constrained pass, never
+	// an executable command. Only the latter may commit the selected time.
 	acceptTol := b.gfoldAcceptanceTolerance()
 	opts.AcceptanceTolerance, wideOpts.AcceptanceTolerance = acceptTol, acceptTol
-	canWiden := !wide || briskPoweredSearch
+	canWiden := !dense && (!wide || briskPoweredSearch)
 	wideOpts.MaxNodes = min(wideOpts.MaxNodes, refNodes)
 	slewWideOpts := wideOpts
 	if slewMinNodes > slewWideOpts.MinNodes && slewMinNodes < slewWideOpts.MaxNodes {
 		slewWideOpts.MinNodes = slewMinNodes
 	}
 
-	// Сначала всегда ищем ТОЧНОЕ попадание в цель (ObjectiveReachTarget): сначала
-	// в окне с ограничением на физически отрабатываемый темп разворота корпуса
-	// (slewWideOpts), и лишь при полной неразрешимости — во всём конусе wideOpts.
-	setup.Objective = gfold.ObjectiveReachTarget
-	traj := gfold.Plan(setup, opts)
-	if canWiden && (traj.Status != gfold.StatusOptimal || traj.Miss > acceptTol) {
-		if wider := gfold.Plan(setup, slewWideOpts); wider.Status == gfold.StatusOptimal &&
-			(traj.Status != gfold.StatusOptimal || wider.Miss < traj.Miss) {
-			traj = wider
-		}
-	}
-	if canWiden && (traj.Status != gfold.StatusOptimal || traj.Miss > acceptTol) &&
-		slewWideOpts.MinNodes > wideOpts.MinNodes {
-		if wider := gfold.Plan(setup, wideOpts); wider.Status == gfold.StatusOptimal &&
-			(traj.Status != gfold.StatusOptimal || wider.Miss < traj.Miss) {
-			traj = wider
-		}
-	}
-	if traj.Status != gfold.StatusOptimal || traj.Miss > acceptTol {
-		setup.Objective = gfold.ObjectiveMinimumMiss
-		cand := gfold.Plan(setup, opts)
-		if canWiden && (cand.Status != gfold.StatusOptimal || cand.Miss > acceptTol) {
-			if wider := gfold.Plan(setup, wideOpts); wider.Status == gfold.StatusOptimal &&
-				(cand.Status != gfold.StatusOptimal || wider.Miss < cand.Miss) {
-				cand = wider
+	setup.MissTolerance = acceptTol
+	// Failed or overlapping windows should not trigger another cone solve
+	// for the same horizon. The memo is local to this navigation sample.
+	base := gfold.NewSearch(setup)
+	search := func(objective gfold.Objective) gfold.Trajectory {
+		best := base.Plan(objective, opts)
+		if canWiden && !acceptableLanding(best, acceptTol) {
+			for _, window := range []gfold.PlanOptions{slewWideOpts, wideOpts} {
+				candidate := base.Plan(objective, window)
+				if candidate.Status == gfold.StatusOptimal && (best.Status != gfold.StatusOptimal || candidate.Miss < best.Miss) {
+					best = candidate
+				}
+				if acceptableLanding(best, acceptTol) || slewWideOpts == wideOpts {
+					break
+				}
 			}
 		}
-		if cand.Status == gfold.StatusOptimal && (traj.Status != gfold.StatusOptimal || cand.Miss < traj.Miss) {
-			traj = cand
-		}
+		return best
+	}
+	objective := gfold.ObjectiveReachTarget
+	traj := search(objective)
+	if !acceptableLanding(traj, acceptTol) {
+		objective = gfold.ObjectiveWithinTolerance
+		traj = search(objective)
 	}
 	if traj.Status != gfold.StatusOptimal {
-		setup.Objective = gfold.ObjectiveSoftLanding
-		traj = gfold.Plan(setup, opts)
-		if traj.Status != gfold.StatusOptimal && canWiden {
-			if wider := gfold.Plan(setup, wideOpts); wider.Status == gfold.StatusOptimal {
-				traj = wider
-			}
+		if b.landingPoweredPhase() {
+			b.gfold.solveStage = "initial"
 		}
-	}
-	if traj.Status != gfold.StatusOptimal {
 		return &traj
 	}
-
-	// Уточнение: сопротивление и силы инерции пересчитываются по найденной
-	// траектории и задача решается ещё раз — уже на выбранном числе узлов,
-	// без повторного перебора по времени полёта.
-	refined := setup
-	refined.Nodes = traj.Nodes
-	air = b.gfoldAirVelocity(frame, traj.Position, traj.Velocity, step)
-	refined.Bias = b.gfoldBias(frame, traj.Position, traj.Velocity, air, traj.Mass)
-	refined.Vehicle = b.gfoldVehicle(nav, engines, traj.Nodes,
-		altitudesOf(traj.Position, b.gfoldAimPoint().Altitude), air, indices,
-		predictedGroups.Schedule, predictedGroups.ScheduleAt, step)
-	if response, ok := b.landingResponse(frame); ok {
-		alpha := math.Min(b.referenceAngularAccel(), traj.Accel[0].Norm()*math.Sin(response.maxGimbal)/response.lever)
-		refined.SlewRate = math.Min(response.gimbalRate, alpha/response.bandwidth)
-		refined.SlewReference = traj.Accel
+	response, hasResponse := b.landingResponse(frame)
+	refine := func(t gfold.Trajectory, obj gfold.Objective) gfold.Trajectory {
+		refined := setup
+		refined.Objective = obj
+		refined.Nodes = t.Nodes
+		air := b.gfoldAirVelocityAt(frame, t.Position, t.Velocity, step, start)
+		refined.Bias = b.gfoldBias(frame, t.Position, t.Velocity, air, t.Mass)
+		refined.Vehicle = b.gfoldVehicle(nav, engines, t.Nodes,
+			altitudesOf(t.Position, b.gfoldAimPoint().Altitude), air, indices,
+			predictedGroups.Schedule, predictedGroups.ScheduleAt, step)
+		if hasResponse {
+			refined.SlewRate = response.slewLimit(t.Accel[0].Norm(), b.referenceAngularAccel())
+			refined.SlewReference = t.Accel
+		}
+		return gfold.Solve(refined)
 	}
-	// Only the refined trajectory includes the turn-rate constraint.
-	// Keep tracking the previous checked plan if this solve fails.
-	second := gfold.Solve(refined)
-	return &second
+	if !b.landingPoweredPhase() {
+		probe := refine(traj, objective)
+		return &probe
+	}
+	b.gfold.solveStage = "refined"
+	result := refineLandingTime(traj, objective, refNodes, acceptTol, base.At, refine)
+	if prefix != nil && result.Status == gfold.StatusOptimal {
+		result.Prefix = prefix
+		result.FuelUsed += prefix.FuelUsed
+	}
+	return &result
+}
+
+func acceptableLanding(t gfold.Trajectory, tolerance float64) bool {
+	return t.Status == gfold.StatusOptimal && t.Miss <= tolerance
+}
+
+// Rebuild all node-wise constraints at each candidate time. A longer
+// horizon can make a turn feasible, a shorter one can avoid a throttle
+// floor. The late search must stay bounded in both directions.
+func refineLandingTime(first gfold.Trajectory, objective gfold.Objective, maxNodes int, tolerance float64,
+	at func(gfold.Objective, int) gfold.Trajectory,
+	refine func(gfold.Trajectory, gfold.Objective) gfold.Trajectory) gfold.Trajectory {
+	best := refine(first, objective)
+	if acceptableLanding(best, tolerance) {
+		return best
+	}
+	for _, delta := range []int{1, -1, 2, -2} {
+		n := first.Nodes + delta
+		if n < 4 || n > maxNodes {
+			continue
+		}
+		trial := at(objective, n)
+		if trial.Status != gfold.StatusOptimal {
+			continue
+		}
+		result := refine(trial, objective)
+		if acceptableLanding(result, tolerance) {
+			return result
+		}
+	}
+	if objective == gfold.ObjectiveReachTarget {
+		// Use the physical clearance as a hard bound, not a free landing
+		// point. A small miss may allow the vehicle to complete the turn.
+		bounded := refine(first, gfold.ObjectiveWithinTolerance)
+		if acceptableLanding(bounded, tolerance) {
+			return bounded
+		}
+	}
+	return best
 }
 
 // The surface curves away from the tangent plane.
@@ -925,10 +1060,13 @@ func nodeAltitude(r physics.Vec3, padAltitude float64) float64 {
 
 // Keep ground-relative velocities for kinematics and Coriolis only.
 func (b *Booster) gfoldAirVelocity(f landingFrame, pos, vel []physics.Vec3, step float64) []physics.Vec3 {
+	return b.gfoldAirVelocityAt(f, pos, vel, step, b.elapsed)
+}
+func (b *Booster) gfoldAirVelocityAt(f landingFrame, pos, vel []physics.Vec3, step, start float64) []physics.Vec3 {
 	air := make([]physics.Vec3, len(pos))
 	padAlt := b.gfoldAimPoint().Altitude
 	for k, r := range pos {
-		at := b.elapsed + float64(k)*step
+		at := start + float64(k)*step
 		position := physics.ECEFToECI(f.origin, at).Add(f.toECI(r, at))
 		wind := b.returnWind(position, nodeAltitude(r, padAlt), at)
 		air[k] = vel[k].Sub(f.projectVelocity(wind, at))
@@ -1009,11 +1147,11 @@ func (b *Booster) gfoldUpdate(nav orbit.NavState, dt float64) (physics.Vec3, boo
 	// может стать не просто неоптимальной, а недопустимой).
 	validPlan := g.traj != nil && g.traj.Status == gfold.StatusOptimal
 	need := g.attemptedMask != mask || g.attemptedSize != b.propulsion.Commissioned
-	// A failed wide search costs more than tracking. Allow one extra
-	// interval, but never let exponential backoff consume the entire burn.
+	// Do not skip the next control opportunity after a missed update.
+	// Retry once the propulsion response has become observable.
 	period := gfoldResolveInterval
-	if g.consecutiveFailures > 0 {
-		period *= 2
+	if g.consecutiveFailures > 0 && validPlan && timeToGo > gfoldMinTimeToGo {
+		period = math.Min(period, math.Max(boosterIgnitionLeadTime, timeToGo/4))
 	}
 	need = need || sinceAttempt >= period
 
@@ -1080,8 +1218,10 @@ func (b *Booster) gfoldUpdate(nav orbit.NavState, dt float64) (physics.Vec3, boo
 		g.attemptedSize = b.propulsion.Commissioned
 		g.solves++
 		g.status = traj.Status
+		g.solverStatus = traj.SolverStatus
 		if traj.Status == gfold.StatusOptimal && traj.Miss <= b.gfoldAcceptanceTolerance() {
 			g.traj = traj
+			g.tilt = b.landingPointingLimit(nav, indices)
 			g.solvedAt = b.elapsed
 			g.group = b.propulsion.Commissioned
 			g.planMask = mask
@@ -1153,7 +1293,11 @@ func (b *Booster) gfoldTrack(frame landingFrame, traj *gfold.Trajectory, st gfol
 	remToF := math.Max(traj.TimeOfFlight()-since, 0)
 	lead := math.Min(0.70, 0.24*math.Max(remToF-1.0, 0))
 	futureAccel, _, _ := traj.Command(since + lead)
-	accel.X, accel.Y = futureAccel.X, futureAccel.Y
+	if b.gfoldUsesCaptureGate() && futureAccel.Norm() > 0 {
+		accel = futureAccel.Unit().Scale(nowAccel.Norm())
+	} else {
+		accel.X, accel.Y = futureAccel.X, futureAccel.Y
+	}
 
 	timeToGo := traj.TimeOfFlight() - since
 	if timeToGo < gfoldMinTimeToGo {
@@ -1171,6 +1315,9 @@ func (b *Booster) gfoldTrack(frame landingFrame, traj *gfold.Trajectory, st gfol
 
 	b.gfold.trackPos = posErr.Norm()
 	b.gfold.trackVel = velErr.Norm()
+	if traj.Prefix != nil && since < traj.Prefix.TimeOfFlight() {
+		return traj.Accel[0].Unit().Scale(traj.Prefix.Accel[traj.Prefix.Nodes].Norm())
+	}
 
 	cmd := accel.
 		Add(posErr.Scale(omega * omega)).
@@ -1188,6 +1335,13 @@ func (b *Booster) gfoldTrack(frame landingFrame, traj *gfold.Trajectory, st gfol
 		cmd.Y += kaLat*(nowAccel.Y-actual.Y) - omega*dv.Y
 		if b.gfoldUsesCaptureGate() {
 			cmd = response.trackCaptureGate(st, b.gateHorizontalVelocity(frame), cmd)
+			if b.propulsion.Commissioned <= b.terminalLandingEngineCount() {
+				// Do not increase throttle merely to arrest a large attitude error.
+				nominal := nowAccel.Add(posErr.Scale(omega * omega)).Add(velErr.Scale(2 * omega))
+				if bound := nominal.Norm(); cmd.Norm() > bound {
+					cmd = cmd.Unit().Scale(bound)
+				}
+			}
 		}
 	}
 
@@ -1255,7 +1409,11 @@ func (b *Booster) gfoldDesiredThrust(nav orbit.NavState, dt float64) (physics.Ve
 		hi := perEngine * engines
 		terminalEngines := math.Min(engines, float64(max(b.terminalLandingEngineCount(), 1)))
 		lo := perEngine * terminalEngines * minThrottle
-		if n := thrust.Norm(); n > 1e-9 {
+		if traj := b.gfold.traj; traj != nil && traj.Prefix != nil && b.elapsed-b.gfold.solvedAt < traj.Prefix.TimeOfFlight() {
+			// During startup the first free node sets the direction. The valve
+			// command is full even when the predicted chamber output is lower.
+			thrust = thrust.Unit().Scale(hi)
+		} else if n := thrust.Norm(); n > 1e-9 {
 			thrust = thrust.Scale(physics.Clamp(n, lo, hi) / n)
 		} else {
 			thrust = nav.Frame.Up.Scale(lo)
@@ -1299,6 +1457,8 @@ func (b *Booster) gfoldFallbackReason() string {
 		return "catch_missed"
 	case b.gfold.solves == 0:
 		return "no_solution_yet"
+	case b.gfold.group == 0 && b.gfold.lastFailureReason != "":
+		return b.gfold.lastFailureReason
 	case b.gfold.group != b.propulsion.Commissioned || b.gfold.planMask != b.landingEngineMask():
 		return "engine_group_changed"
 	case b.gfold.lastFailureReason != "":
@@ -1472,36 +1632,69 @@ func (b *Booster) logIgnitionAltitudeDiagnostic(requestedAlt, lateralAlt, lo, hi
 		b.elapsed, requestedAlt, lateralAlt, lateralAlt-requestedAlt, lo, hi, clippedAlt, reason)
 }
 
-// landingIgnitionVerticalRatioTarget — Stage 4.25, ДИАГНОСТИЧЕСКИЙ параметр
-// первого A/B, не откалиброванный физический закон и не joint-feasibility
-// (см. обсуждение FinalDivert): игнорирует реальную боковую ошибку и просто
-// требует, чтобы группа 13 на розжиге тратила не больше этой доли своего
-// макс. ускорения на вертикаль — оставляя разницу боковому каналу с самого
-// начала импульса, а не только после того, как vertAccelReq сам по себе
-// упадёт ниже maxThrustAccel через несколько секунд горения.
-//
-// Числа с живых прогонов (T+312-321, «Посадочный импульс бустера»):
-// vertAccelReq/maxThrustAccel держится 1.0-1.25 первые 5-6 секунд, latAccelCmd
-// в эти же такты около нуля — не потому что боковому каналу нечего просить
-// (xErr уже 275-440 м), а потому что вертикали физически нечем поделиться.
+const lateralForecastTop = 8000.0
+
+// Reserve part of the high group's deceleration budget for steering.
 const landingIgnitionVerticalRatioTarget = 0.80
 
-// lateralIgnitionAltitude adds the time required to translate to the tower
-// and return upright to the vertical-only suicide-burn altitude. The old gate
-// reserved time only for braking descent, so hundreds of metres of lateral
-// correction were first presented to guidance a few seconds before capture.
-//
-// Stage 4.25 fills in what was a no-op stub: extra altitude, so that
-// ignition happens with only landingIgnitionVerticalRatioTarget of group 13's
-// max acceleration already spoken for by the vertical channel, instead of
-// the ~1.0 implied by igniting right at the suicide-burn boundary
-// (verticalAltitude). The extra distance is the classic kinematic
-// difference between stopping at full authority and stopping at a derated
-// one — same landingStoppingDistance used everywhere else in this file, not
-// a new formula. This is the diagnostic knob the terminal-guidance
-// investigation asked for (Stage 4.25 A/B), not the eventual joint
-// vertical+lateral feasibility criterion — it does not look at the actual
-// lateral error at all, only at how much headroom group 13 has in principle.
+func descentTransferDistance(v0, v1, duration, perMass, g float64) float64 {
+	drop := 0.5 * (v0 + v1) * duration
+	// A constant deceleration suffices when it fits in the terminal group.
+	// Otherwise reserve a first leg on five and integrate both trapezoids.
+	a3 := landingGroupBrake(perMass, boosterLandingLow, g)
+	a5 := landingGroupBrake(perMass, boosterLandingMid, g)
+	if a3 <= 0 || a5 <= a3 || v0-v1 <= a3*duration {
+		return drop
+	}
+	switchAt := (v0 - v1 - a3*duration) / (a5 - a3)
+	if switchAt >= duration {
+		return v0*duration - 0.5*a5*duration*duration
+	}
+	v := v0 - a5*switchAt
+	return 0.5 * ((v0+v)*switchAt + (v+v1)*(duration-switchAt))
+}
+
+func landingGroupBrake(perMass float64, engines int, g float64) float64 {
+	return 0.78*perMass*float64(engines)*math.Cos(22*physics.DegToRad) - g
+}
+
+// translationTime estimates a simultaneous two-axis transfer to a fixed
+// point with a prescribed arrival velocity. For a given T, the reachable
+// displacement about (v0+v1)*T/2 has half-width a*T²/4 - (v1-v0)²/(4*a).
+// Solve this inequality on each axis, then share a single thrust budget.
+func translationTime(pos, velocity, arrival, up physics.Vec3, maxAccel float64) float64 {
+	if maxAccel <= 0 {
+		return math.Inf(1)
+	}
+	radial := pos.Unit()
+	if pos.Norm() < 1e-6 {
+		return velocity.Sub(arrival).Norm() / maxAccel
+	}
+	cross := up.Cross(radial).Unit()
+	mean := velocity.Add(arrival).Scale(0.5)
+	delta := arrival.Sub(velocity)
+	feasible := func(t float64) bool {
+		required := func(axis physics.Vec3) float64 {
+			r := math.Abs(pos.Dot(axis)+t*mean.Dot(axis)) * 2 / (t * t)
+			return r + math.Hypot(r, delta.Dot(axis)/t)
+		}
+		return math.Hypot(required(radial), required(cross)) <= maxAccel
+	}
+	lo, hi := 0.0, math.Max(1, 2*math.Sqrt(pos.Norm()/maxAccel))
+	for !feasible(hi) && hi < 256 {
+		lo, hi = hi, hi*2
+	}
+	for hi-lo > 0.01 {
+		mid := (lo + hi) * 0.5
+		if feasible(mid) {
+			hi = mid
+		} else {
+			lo = mid
+		}
+	}
+	return hi
+}
+
 // pontryaginMinTime1D возвращает точное минимальное время приведения двойного
 // интегратора x” = u, |u| <= aMax из состояния (x, v) в (0, 0).
 func pontryaginMinTime1D(x, v, aMax float64) float64 {
@@ -1547,11 +1740,10 @@ func (b *Booster) lateralIgnitionAltitude(nav orbit.NavState, verticalAltitude f
 	// predictLanding already includes chamber response in verticalAltitude.
 	alt := verticalAltitude + math.Max(0, dTarget-dFull)
 
-	// В нижних слоях атмосферы решаем связанную пространственно-временную задачу
-	// входа в ворота Mechazilla: минимальное время бокового манёвра Понтрягина
-	// переводится в высоту двухступенчатого вертикального торможения 13→5 камер.
-	// Introduce the lateral forecast continuously over a braking distance.
-	const lateralForecastTop = 8000.0
+	// Fade the predicted two-axis transfer in over one braking distance.
+	// The approach point is fixed. Its desired crossing velocity belongs
+	// in the terminal condition, not in the initial ground velocity.
+
 	if nav.Altitude < lateralForecastTop {
 		posErr := b.coastPredPosErr
 		velErr := b.coastPredVelErr
@@ -1572,13 +1764,12 @@ func (b *Booster) lateralIgnitionAltitude(nav orbit.NavState, verticalAltitude f
 			targetGateVel = nav.Frame.East.Scale(ve).Add(nav.Frame.North.Scale(vn))
 		}
 
-		const ignSpoolTime = 0.5 * boosterIgnitionLeadTime
+		ignSpoolTime := b.landingSpoolDelay()
 		posGate := posErr.Sub(mouthBias)
-		velGate := velErr.Sub(targetGateVel)
 
 		v0 := math.Max(descent, captureHandoverDescentSpeed)
 		vGate := captureHandoverDescentSpeed
-		vHandover13 := math.Min(v0, math.Max(0.38*v0, 95.0))
+		vHandover13 := highGroupExitSpeed(v0)
 		// Use the same net deceleration budget as the vertical stopping
 		// calculation above. A second derating here counted the steering
 		// reserve twice and added a long low-thrust coast after cutback.
@@ -1587,32 +1778,25 @@ func (b *Booster) lateralIgnitionAltitude(nav orbit.NavState, verticalAltitude f
 		if v0 > vHandover13 && a1 > 0 {
 			t1 = (v0 - vHandover13) / a1
 		}
-		retroScale := 1.0
-		if v0 > 1.0 {
-			retroScale = vHandover13 / v0
-		}
-		posAfter13 := posGate.Add(velGate.Scale(ignSpoolTime + 0.5*(1.0+retroScale)*t1))
-		velAfter13 := velGate.Scale(retroScale)
-
-		aLat2 := math.Max(1.32*g*math.Tan(gfoldMaxTilt), 6.0)
-		r2 := posAfter13.Norm()
-		t2 := 0.0
-		if r2 > 1e-3 {
-			uRad := posAfter13.Scale(1 / r2)
-			uCross := nav.Frame.Up.Cross(uRad)
-			tRad := pontryaginMinTime1D(r2, velAfter13.Dot(uRad), aLat2)
-			tCross := math.Abs(velAfter13.Dot(uCross)) / aLat2
-			t2 = math.Hypot(tRad, tCross)
-		} else {
-			t2 = velAfter13.Norm() / aLat2
-		}
-
+		posAfterSpool := posGate.Add(velErr.Scale(ignSpoolTime))
+		aLat2 := transferAcceleration(g)
+		velAfter13 := transferVelocity(posAfterSpool, velErr, targetGateVel, t1, (target+g)*math.Tan(gfoldMaxTilt), aLat2)
+		posAfter13 := posAfterSpool.Add(velErr.Add(velAfter13).Scale(.5 * t1))
+		t2 := translationTime(posAfter13, velAfter13, targetGateVel, nav.Frame.Up, aLat2)
 		gateAlt := b.tower.CatchHeight + captureBrakingHeight
-		posAfterSpool := posGate.Add(velGate.Scale(ignSpoolTime))
 		coneAlt := gateAlt + 1.05*posAfterSpool.Norm() + 0.5*descent*ignSpoolTime
 
 		drop1 := v0*ignSpoolTime + 0.5*(v0+vHandover13)*t1
-		drop2 := 0.528 * (vHandover13 + vGate) * t2
+		// Reserve the impulse lost while building up lateral thrust. A
+		// linear rise lasting one attitude response costs half the interval.
+		turnLoss := 0.0
+		if bw := b.attitude.Config.Bandwidth; bw > 0 {
+			turnLoss = 0.5 * math.Min(1/bw, t2)
+		}
+		// Throttling down already starts while the controller confirms
+		// that the next group is sufficient. The two intervals overlap.
+		settling := turnLoss + math.Max(landingGroupDwellTime, captureResponseLead)
+		drop2 := vHandover13*settling + descentTransferDistance(vHandover13, vGate, t2, perEngine/mass, g)
 		divertAlt := gateAlt + drop1 + drop2
 		weight := smoothstep(0, math.Max(dFull, 1), lateralForecastTop-nav.Altitude)
 		alt += weight * math.Max(0, math.Max(coneAlt, divertAlt)-alt)
@@ -1668,14 +1852,6 @@ func gfoldStatusString(b *Booster) string {
 		return ""
 	}
 	return b.gfold.status.String()
-}
-
-// gfoldTilt возвращает предельный угол отклонения тяги и запоминает его:
-// тем же пределом ограничивается не только сама задача, но и команда
-// обратной связи (см. gfoldTrack).
-func (b *Booster) gfoldTilt(nav orbit.NavState, indices []int) float64 {
-	b.gfold.tilt = b.landingPointingLimit(nav, indices)
-	return b.gfold.tilt
 }
 
 // gfoldApplicable сообщает, находится ли ступень в том режиме, для которого

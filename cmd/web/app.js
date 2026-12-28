@@ -1647,6 +1647,19 @@ function renderVehicleTabs() {
   }
 }
 
+const LANDING_REASON = {
+  catch_missed: 'Зона захвата пройдена',
+  no_solution_yet: 'Нет решения',
+  engine_group_changed: 'Смена двигателей',
+  infeasible: 'Цель недостижима',
+  solver_failed: 'Сбой расчёта',
+  terminal_miss: 'Промах выше допуска',
+  not_applicable: 'Вне режима G-FOLD',
+  no_valid_plan: 'Нет плана',
+  expired_plan: 'План устарел',
+  invalid_command: 'Ошибка команды',
+};
+
 /* Компактная карточка бустера: фаза возврата и цифры, которых нет у корабля
    (решётчатые рули и захват башней).
    Двигатели/насосы/параметры/воздействия бустер показывает в тех же
@@ -1674,8 +1687,8 @@ function renderBoosterPanel(b) {
     c.append(bb);
     grid.append(c);
   };
-  const textRow = (title, text) => {
-    const c = el('div', 'kv s-normal');
+  const textRow = (title, text, status = 'normal') => {
+    const c = el('div', `kv s-${status}`);
     c.append(el('span', null, title));
     c.append(el('b', null, text || '—'));
     grid.append(c);
@@ -1697,7 +1710,26 @@ function renderBoosterPanel(b) {
   row('Двигателей', b.enginesRunning, 0);
   row('Топливо', b.fuelMass / 1000, 1, 'т');
   row('Газ наддува', b.ventGasMass, 0, 'кг');
+  const source = b.landingGuidanceSource;
+  const failure = b.gfoldLastFailureReason;
+  if (source || b.gfoldStatus || failure) {
+    const command = { gfold: 'G-FOLD', capture: 'Подвод к рукам', fallback: 'Резерв' };
+    const solve = { optimal: 'Сошёлся', infeasible: 'Нет решения', failed: 'Сбой' };
+    textRow('Источник команды', command[source] || source, source === 'fallback' ? 'warning' : 'normal');
+    textRow('План G-FOLD', b.gfoldPlanActive ? 'Действует' : 'Неактивен');
+    textRow('Решатель G-FOLD', solve[b.gfoldStatus] || b.gfoldStatus);
+    textRow('Отказов / расчётов', `${b.gfoldFailures || 0} / ${b.gfoldSolves || 0}`);
+    const fallback = b.landingGuidanceFallbackReason;
+    if (failure) textRow('Отказ G-FOLD', LANDING_REASON[failure] || failure, 'warning');
+    if (source === 'fallback') textRow('Причина резерва', LANDING_REASON[fallback] || fallback, 'warning');
+  }
   box.append(grid);
+
+  if (failure && failure !== 'not_applicable' && (b.gfoldSolveStage || b.gfoldSolverStatus)) {
+    const stage = { initial: 'первичный расчёт', refined: 'уточнение траектории' };
+    const diagnostic = ['G-FOLD', stage[b.gfoldSolveStage] || b.gfoldSolveStage, b.gfoldSolverStatus];
+    box.append(el('div', 'muted', diagnostic.filter(Boolean).join(' · ')));
+  }
 
   if (b.gridFins?.length) {
     const fins = el('div', 'muted');

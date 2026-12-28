@@ -8,12 +8,49 @@ import (
 
 	"rocketTelemetrySim/simulator/env"
 	"rocketTelemetrySim/simulator/orbit"
+	"rocketTelemetrySim/simulator/orbit/gfold"
+	"rocketTelemetrySim/simulator/physics"
 	"rocketTelemetrySim/simulator/vehicle"
 )
 
 // -----------------------------------------------------------------------------
 // Телеметрия: сериализация на каждой фазе и доступ из нескольких горутин.
 // -----------------------------------------------------------------------------
+
+func TestBoosterTelemetryLandingGuidance(t *testing.T) {
+	b := newTestBooster(t, physics.Vec3{X: physics.EarthRadius + 120}, physics.Vec3{}, 380)
+	b.phase = BoosterLandingBurn
+	b.setEngineGroupIndices(b.landingGroupIndices[1])
+	nav := orbit.NewNavState(b.state.Position, b.state.Velocity, physics.Vec3{}, 300000, 0, 0, b.elapsed, orbit.PhaseEntry)
+	if !math.IsNaN(boosterGuidanceSourceCode(boosterTelemetry(b, b.elapsed).GuidanceSource)) {
+		t.Fatal("no command must be distinguishable from fallback")
+	}
+
+	// A rejected replan can leave a usable trajectory from the previous solve.
+	b.gfold.traj = &gfold.Trajectory{Status: gfold.StatusOptimal}
+	b.gfold.valid, b.gfold.command = true, nav.Frame.Up.Scale(4e6)
+	b.gfold.group, b.gfold.planMask = b.propulsion.Commissioned, b.landingEngineMask()
+	b.gfold.solves, b.gfold.failures = 2, 1
+	b.gfold.status, b.gfold.lastFailureReason = gfold.StatusFailed, "solver_failed"
+	b.gfold.solveStage, b.gfold.solverStatus = "refined", "max-iterations"
+	check := func(active bool, source string, code float64, fallback string) {
+		t.Helper()
+		b.prepareLandingActuatorCommand(nav)
+		s := boosterTelemetry(b, b.elapsed)
+		if s.GfoldStatus != "failed" || s.GfoldLastFailureReason != "solver_failed" ||
+			s.GfoldSolveStage != "refined" || s.GfoldSolverStatus != "max-iterations" ||
+			s.GfoldPlanActive != active || s.GuidanceSource != source ||
+			boosterGuidanceSourceCode(s.GuidanceSource) != code || s.GuidanceFallbackReason != fallback {
+			t.Fatalf("status=%s failure=%s active=%t source=%s fallback=%s",
+				s.GfoldStatus, s.GfoldLastFailureReason, s.GfoldPlanActive, s.GuidanceSource, s.GuidanceFallbackReason)
+		}
+	}
+	check(true, "gfold", 1, "")
+	b.setEngineGroupIndices(b.landingGroupIndices[2])
+	check(false, "fallback", 0, "engine_group_changed")
+	b.phase, b.captureStaging, b.towerLink = BoosterFinalDivert, true, true
+	check(false, "capture", 2, "")
+}
 
 func TestFirstStageTelemetryExistsFromLaunch(t *testing.T) {
 	sim := NewSimulationWithSeed(vehicle.Falcon9Config(), DefaultTimeConfig(), testSeed)

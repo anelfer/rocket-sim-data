@@ -22,6 +22,11 @@ func Solve(s Setup) Trajectory {
 	switch s.Objective {
 	case ObjectiveReachTarget:
 		return solveMode(s, modeExactFuel)
+	case ObjectiveWithinTolerance:
+		if !(s.MissTolerance > 0) || math.IsInf(s.MissTolerance, 0) {
+			return Trajectory{Status: StatusFailed, SolverStatus: "invalid-tolerance"}
+		}
+		return solveMode(s, modeBoundedFuel)
 	case ObjectiveSoftLanding:
 		// Горизонтальная цель не задаётся: допуск на промах заведомо
 		// больше любого достижимого за время полёта смещения, так что
@@ -47,7 +52,11 @@ func Solve(s Setup) Trajectory {
 	// численно, потому что сам оптимум известен лишь с точностью решателя.
 	relaxed := s
 	relaxed.MissTolerance = best.Miss + math.Max(0.01*best.Miss, 0.5)
-	if cheap := solveMode(relaxed, modeBoundedFuel); cheap.Status == StatusOptimal {
+	preserve := s.MissTolerance > 0 && best.Miss <= s.MissTolerance
+	if preserve {
+		relaxed.MissTolerance = math.Min(relaxed.MissTolerance, s.MissTolerance)
+	}
+	if cheap := solveMode(relaxed, modeBoundedFuel); cheap.Status == StatusOptimal && (!preserve || cheap.Miss <= s.MissTolerance) {
 		return cheap
 	}
 	return best
@@ -55,8 +64,9 @@ func Solve(s Setup) Trajectory {
 
 // solveMode собирает и решает одну задачу выбранного вида.
 func solveMode(s Setup, m mode) Trajectory {
-	if s.Nodes < 1 || s.Step <= 0 || len(s.Rho1) <= s.Nodes || len(s.Rho2) <= s.Nodes {
-		return Trajectory{Status: StatusFailed}
+	if s.Nodes < 1 || s.Step <= 0 || len(s.Rho1) <= s.Nodes || len(s.Rho2) <= s.Nodes ||
+		(s.SlewRate > 0 && len(s.SlewReference) <= s.Nodes) {
+		return Trajectory{Status: StatusFailed, SolverStatus: "invalid-setup"}
 	}
 	p, sc, w, z0 := build(s, m)
 	sol := socp.Solve(p, socp.DefaultOptions())
@@ -64,11 +74,13 @@ func solveMode(s Setup, m mode) Trajectory {
 	switch sol.Status {
 	case socp.StatusOptimal:
 	case socp.StatusInfeasible:
-		return Trajectory{Status: StatusInfeasible, Iterations: sol.Iterations}
+		return Trajectory{Status: StatusInfeasible, Iterations: sol.Iterations, SolverStatus: sol.Status.String()}
 	default:
-		return Trajectory{Status: StatusFailed, Iterations: sol.Iterations}
+		return Trajectory{Status: StatusFailed, Iterations: sol.Iterations, SolverStatus: sol.Status.String()}
 	}
-	return reconstruct(s, m, sc, w, z0, sol)
+	t := reconstruct(s, m, sc, w, z0, sol)
+	t.SolverStatus = sol.Status.String()
+	return t
 }
 
 // reconstruct переводит решение конической задачи обратно в физические
@@ -267,11 +279,39 @@ func DefaultPlanOptions(minNodes, maxNodes int) PlanOptions {
 // Сравнивать их взвешенной суммой было бы неверно по той же причине, по
 // которой Solve не сводит две задачи в одну.
 func Plan(s Setup, opt PlanOptions) Trajectory {
-	return planHorizons(opt, func(n int) Trajectory {
-		trial := s
-		trial.Nodes = n
-		return Solve(trial)
-	})
+	return NewSearch(s).Plan(s.Objective, opt)
+}
+
+// Search memoizes fixed-time candidates within one immutable state,
+// actuator schedule and discretization. Different objectives never share
+// results. Treat returned node arrays as read-only.
+type Search struct {
+	setup     Setup
+	solutions map[trialKey]Trajectory
+}
+type trialKey struct {
+	objective Objective
+	nodes     int
+}
+
+func NewSearch(s Setup) *Search {
+	return &Search{setup: s, solutions: make(map[trialKey]Trajectory)}
+}
+
+func (q *Search) At(objective Objective, nodes int) Trajectory {
+	key := trialKey{objective, nodes}
+	if t, ok := q.solutions[key]; ok {
+		return t
+	}
+	s := q.setup
+	s.Objective, s.Nodes = objective, nodes
+	t := Solve(s)
+	q.solutions[key] = t
+	return t
+}
+
+func (q *Search) Plan(objective Objective, opt PlanOptions) Trajectory {
+	return planHorizons(opt, func(n int) Trajectory { return q.At(objective, n) })
 }
 
 func planHorizons(opt PlanOptions, solve func(int) Trajectory) Trajectory {
@@ -288,7 +328,7 @@ func planHorizons(opt PlanOptions, solve func(int) Trajectory) Trajectory {
 		tolerance = 1
 	}
 	cache := map[int]Trajectory{}
-	failure := StatusInfeasible
+	failure := Trajectory{Status: StatusInfeasible}
 	eval := func(n int) Trajectory {
 		if t, ok := cache[n]; ok {
 			return t
@@ -296,7 +336,7 @@ func planHorizons(opt PlanOptions, solve func(int) Trajectory) Trajectory {
 		t := solve(n)
 		if t.Status == StatusFailed {
 			// Численный сбой не доказывает недостижимость цели.
-			failure = StatusFailed
+			failure = t
 		}
 		cache[n] = t
 		return t
@@ -342,7 +382,7 @@ func planHorizons(opt PlanOptions, solve func(int) Trajectory) Trajectory {
 		}
 	}
 	if bestN < 0 {
-		return Trajectory{Status: failure}
+		return failure
 	}
 
 	// Уточнение золотым сечением внутри отрезка между соседними точками

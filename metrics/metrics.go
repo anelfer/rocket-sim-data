@@ -255,14 +255,16 @@ var (
 
 	boosterGfoldStatus = gauge("rocket_booster_gfold_status",
 		"Исход последнего решения задачи наведения: 0 — решение найдено, 1 — цель недостижима, 2 — решатель не сошёлся, NaN — задача ещё не решалась")
+	boosterGfoldPlanActive = gauge("rocket_booster_gfold_plan_active",
+		"1 — команда действующего плана G-FOLD пригодна для текущего состава двигателей, 0 — нет")
 	boosterGuidanceSource = gauge("rocket_booster_landing_guidance_source",
-		"Источник команды тяги для ориентации и дросселя: 1 — G-FOLD, 0 — резервный терминальный закон, NaN — посадочный импульс ещё не начался")
+		"Источник последней посадочной команды тяги: 0 — резерв, 1 — G-FOLD, 2 — подвод к рукам, NaN — команд ещё не было")
 	boosterGfoldCommandDelta = gauge("rocket_booster_gfold_command_delta_newton",
 		"Разница между командой G-FOLD и командой после физических ограничений, Н; NaN когда G-FOLD не управляет")
 	boosterGfoldSolves = gauge("rocket_booster_gfold_solves_total",
 		"Сколько раз запрошено решение задачи наведения посадочного импульса")
 	boosterGfoldFailures = gauge("rocket_booster_gfold_failures_total",
-		"Сколько решений не удалось получить (исполнительный контур переходит на резервный закон)")
+		"Число отклонённых пересчётов G-FOLD, включая случаи продолжения полёта по предыдущему плану")
 	boosterGfoldInfeasible = gauge("rocket_booster_gfold_infeasible_total",
 		"Сколько раз G-FOLD доказал недостижимость терминального состояния")
 	boosterGfoldSolverFailed = gauge("rocket_booster_gfold_solver_failed_total",
@@ -353,7 +355,7 @@ func collectors() []prometheus.Collector {
 		boosterEngines, boosterPhase,
 		boosterVentGas, boosterTilt, boosterSplashV, boosterSplashdown, boosterDestroyed,
 		boosterFinDeflection,
-		boosterGfoldStatus, boosterGuidanceSource, boosterGfoldCommandDelta,
+		boosterGfoldStatus, boosterGfoldPlanActive, boosterGuidanceSource, boosterGfoldCommandDelta,
 		boosterGfoldSolves, boosterGfoldFailures,
 		boosterGfoldInfeasible, boosterGfoldSolverFailed, boosterGfoldMissRejected,
 		boosterFinTorqueReq, boosterFinTorqueDone, boosterFinSaturated,
@@ -408,6 +410,7 @@ func undefinedOnStart() []prometheus.Gauge {
 		boosterThrustToWeight, boosterMinimumThrustFraction, boosterMinimumThrustMeasured,
 		boosterEngines, boosterPhase,
 		boosterVentGas, boosterTilt, boosterSplashV, boosterSplashdown, boosterDestroyed,
+		boosterGfoldStatus, boosterGfoldPlanActive, boosterGuidanceSource, boosterGfoldCommandDelta,
 	}
 }
 
@@ -655,6 +658,7 @@ type BoosterSample struct {
 	// ещё ни разу не решалась, и это осмысленно отличается от нуля («решение
 	// найдено»), см. CLAUDE.md про неопределённые величины.
 	GfoldStatus        float64
+	GfoldPlanActive    bool
 	GuidanceSource     float64
 	GfoldCommandDelta  float64
 	GfoldSolves        float64
@@ -746,6 +750,7 @@ func SetBooster(s BoosterSample) {
 		boosterSplashV.Set(math.NaN())
 	}
 	boosterGfoldStatus.Set(s.GfoldStatus)
+	boosterGfoldPlanActive.Set(boolToFloat(s.GfoldPlanActive))
 	boosterGuidanceSource.Set(s.GuidanceSource)
 	boosterGfoldCommandDelta.Set(s.GfoldCommandDelta)
 	boosterGfoldSolves.Set(s.GfoldSolves)

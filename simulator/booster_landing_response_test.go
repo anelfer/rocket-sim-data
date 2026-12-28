@@ -59,3 +59,53 @@ func TestCaptureDriftReachable(t *testing.T) {
 		t.Fatal("insufficient braking authority")
 	}
 }
+
+func TestLandingRotationBrakingLead(t *testing.T) {
+	r := landingResponse{lever: 10, maxGimbal: 0.2, bandwidth: 1, gimbalRate: 0.3}
+	rate := physics.Vec3{Y: 0.06}
+	// Stopping distance is omega²/(2 alpha); reversing rotation reverses lead.
+	slow := r.stoppingLead(rate, 15, 0.2, 1)
+	fast := r.stoppingLead(rate.Scale(-2), 15, 0.2, 1)
+	if slow.Y <= 0 || fast != slow.Scale(-4) || slow.X != 0 || slow.Z != 0 {
+		t.Fatalf("unexpected leads %v and %v", slow, fast)
+	}
+	heavy := r
+	heavy.lever *= 4
+	if heavy.stoppingLead(rate, 15, 0.2, 1).Y <= slow.Y || heavy.slewLimit(15, 0.2) >= r.slewLimit(15, 0.2) {
+		t.Fatal("larger inertia did not lengthen angular stopping or constrain the planner")
+	}
+	if r.stoppingLead(rate.Scale(100), 15, 0.2, 1).Norm() > r.maxGimbal || r.stoppingLead(rate, 15, 0.2, 0).Norm() != 0 {
+		t.Fatal("braking correction ignored handoff or gimbal limit")
+	}
+}
+
+func TestArmApproachDampsRotationInsideWindow(t *testing.T) {
+	tower := CatchTower{MaxHorizontal: 2, CorridorAlong: 6, MaxTilt: 5}
+	along := physics.Vec3{X: 1}
+	r := landingResponse{lever: 12, bandwidth: 1.2, damping: 1, axis: physics.Vec3{Z: 1}}
+	// Same centre-of-percussion speed. Only the direction of rotation differs.
+	hold := func(rate float64) float64 {
+		r.rate = along.Scale(rate)
+		return r.brakeAlongArms(tower, along, 0, -r.lever*rate, 1, 2.5, 12, 0, -0.5)
+	}
+	if hold(0) != 0 || hold(0.01) >= 0 || hold(-0.01) <= 0 {
+		t.Fatal("near contact the attitude command must oppose rotation")
+	}
+	r.rate = physics.Vec3{}
+	const inward = -0.4
+	if got := r.brakeAlongArms(tower, along, 4, -3, 12, 6, 12, 0, inward); got <= 0 {
+		t.Fatalf("continued to accelerate inward despite braking room: %g", got)
+	}
+	if got := r.brakeAlongArms(tower, along, 18, -1, 12, 6, 12, 0, inward); got != inward {
+		t.Fatalf("interrupted corridor guidance before the support was reachable: %g", got)
+	}
+	if got := r.brakeAlongArms(tower, along, -7, 0, 4.5, 4, 12, 0, 0.6); got != 0.6 {
+		t.Fatalf("suppressed outward correction after passing the window: %g", got)
+	}
+	if got := r.brakeAlongArms(tower, along, 1.5, -3, 4.5, 4, 12, 0, 1.5); got < 1.5 {
+		t.Fatalf("limited braking below the required acceleration: %g", got)
+	}
+	if got := r.brakeAlongArms(tower, along, 0, -4, 4, 4, 12, 0, 1.5); got < 1.5 {
+		t.Fatalf("attitude hold suppressed urgent braking: %g", got)
+	}
+}

@@ -6,6 +6,8 @@ import (
 	"log"
 	"math"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
 
 	"rocketTelemetrySim/simulator/orbit"
@@ -109,7 +111,32 @@ func TestBoosterCatchAcrossMissionsAndRandomSeeds(t *testing.T) {
 	checkBoosterSeeds(t, []int64{896989432, 1147026353, 1467026297, 1441258931, 81715716, 1646768689, 1487242, 1866404494, 509433549, 13037638, 428547495, 1588228635, 317043887, 771801273, 5717164, 1857091319})
 }
 
+// TestBoosterLandingReplay accepts any recorded weather sample. Keeping
+// the list outside of production code prevents a benchmark from changing
+// the controller or adding another long sweep to each ordinary test run.
+func TestBoosterLandingReplay(t *testing.T) {
+	fields := strings.Fields(os.Getenv("ROCKET_LANDING_SEEDS"))
+	if len(fields) == 0 {
+		t.Skip("set ROCKET_LANDING_SEEDS to replay a weather sample")
+	}
+	seeds := make([]int64, 0, len(fields))
+	seen := make(map[int64]bool)
+	for _, field := range fields {
+		seed, err := strconv.ParseInt(field, 10, 64)
+		if err != nil || seen[seed] {
+			t.Fatalf("invalid or duplicate weather seed %q", field)
+		}
+		seen[seed] = true
+		seeds = append(seeds, seed)
+	}
+	checkBoosterMissions(t, seeds, []string{"orbital"})
+}
+
 func checkBoosterSeeds(t *testing.T, seeds []int64) {
+	checkBoosterMissions(t, seeds, []string{"orbital", "transatmospheric"})
+}
+
+func checkBoosterMissions(t *testing.T, seeds []int64, missions []string) {
 	if testing.Short() {
 		t.Skip("multi-seed booster catch across missions")
 	}
@@ -117,7 +144,7 @@ func checkBoosterSeeds(t *testing.T, seeds []int64) {
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
 	p, _ := vehicle.ProfileByID("starship")
-	for _, missionID := range []string{"orbital", "transatmospheric"} {
+	for _, missionID := range missions {
 		m, ok := vehicle.MissionByID(missionID)
 		if !ok {
 			t.Fatalf("unknown mission %q", missionID)
@@ -130,7 +157,10 @@ func checkBoosterSeeds(t *testing.T, seeds []int64) {
 				dt := sim.Time.Step
 				var b *Booster
 				var mecoAlt, sep, sepAlt, cutAlt, cutVz float64
-				var terminalPlans int
+				var terminalPlans, preCaptureLosses, fallbackTicks int
+				var fiveAt, threeAt, captureAt, rangeAtThree float64
+				var earlyRejections, loggedRejections int
+				var wasUsable bool
 				var ignAlt, ignXErr, apex, ignitionTime, cutoff, burn, apexTime, exitRate float64
 				var trace []string
 				lastTraceSec := -1
@@ -148,8 +178,41 @@ func checkBoosterSeeds(t *testing.T, seeds []int64) {
 						sep = b.boostbackStartElapsed
 						sepAlt = b.state.Altitude()
 					}
-					if b.captureApproachActive() && b.gfoldCommandUsable() {
-						terminalPlans++
+					if b.landingPoweredPhase() {
+						group := b.propulsion.Commissioned
+						if group == boosterLandingMid && fiveAt == 0 {
+							fiveAt = b.elapsed
+						}
+						if group == boosterLandingLow && threeAt == 0 {
+							threeAt = b.elapsed
+							x, y, _ := b.tower.decompose(b.state.Position, b.elapsed)
+							tx, ty := b.tower.trackedTarget(b.towerArmAcross)
+							rangeAtThree = math.Hypot(x-tx, y-ty)
+						}
+						if threeAt == 0 {
+							earlyRejections = b.gfold.failures
+						}
+						if b.captureApproachActive() && captureAt == 0 {
+							captureAt = b.elapsed
+						}
+						usable := b.gfoldCommandUsable()
+						if b.gfold.failures > loggedRejections {
+							t.Logf("REJECT %s %d at=%.2f aboveCatch=%.2f engines=%d capture=%t stage=%s status=%s previousUsable=%t",
+								missionID, seed, b.elapsed, b.catchAltitude(b.state.Altitude()), b.propulsion.RunningEngines(),
+								b.captureApproachActive(), b.gfold.solveStage, b.gfold.solverStatus, usable)
+							loggedRejections = b.gfold.failures
+						}
+						if b.captureApproachActive() {
+							if usable {
+								terminalPlans++
+							}
+						} else if wasUsable && !usable {
+							preCaptureLosses++
+						}
+						if b.landingGuidanceSource == "fallback" {
+							fallbackTicks++
+						}
+						wasUsable = usable
 					}
 					if b.state.Altitude() > apex {
 						apex = b.state.Altitude()
@@ -209,10 +272,19 @@ func checkBoosterSeeds(t *testing.T, seeds []int64) {
 				if b == nil {
 					t.Fatalf("%s seed=%d: booster never separated", missionID, seed)
 				}
+				caught := b.phase == BoosterCaught && b.catch.Success &&
+					b.catch.LugSupport[0] && b.catch.LugSupport[1] &&
+					!b.catch.Impact && b.propulsion.RunningEngines() == 0
+				t.Logf("LANDING %s %d caught=%t elapsedSinceIgnition=%.2f solves=%d rejected=%d "+
+					"solverFailed=%d infeasible=%d terminalMiss=%d lossesBeforeCapture=%d fallbackSeconds=%.2f",
+					missionID, seed, caught, b.elapsed-ignitionTime, b.gfold.solves, b.gfold.failures,
+					b.gfold.solverFailed, b.gfold.infeasible, b.gfold.missRejected, preCaptureLosses, dt*float64(fallbackTicks))
+				t.Logf("APPROACH %s %d fiveAt=%.2f threeAt=%.2f captureAt=%.2f rangeAtThree=%.2f rejectedBeforeThree=%d",
+					missionID, seed, fiveAt, threeAt, captureAt, rangeAtThree, earlyRejections)
 				t.Logf("EVENTS %s %d meco=%.2f mecoAlt=%.0f sep=%.2f sepAlt=%.0f full=%.2f cutAlt=%.0f cutVz=%.2f center=%t left=%t right=%t lugA=%.3f lugB=%.3f terminalTicks=%d returnMiss=%.1f abortAt=%.2f", missionID, seed, sim.mecoTime, mecoAlt, sep, sepAlt, b.boostbackBurnStart, cutAlt, cutVz, b.catch.CenterAccepted, b.catch.LugSupport[0], b.catch.LugSupport[1], b.lugContacts[0].at, b.lugContacts[1].at, terminalPlans, b.returnMiss, b.abortAt)
 				t.Logf("PROFILE %s %d apex=%.1f ignition=%.2f apexTime=%.2f cutoff=%.2f burn=%.2f exitRate=%.2f", missionID, seed, apex, ignitionTime, apexTime, cutoff, burn, exitRate)
 				targetAlong, targetAcross := b.tower.trackedTarget(b.catch.ArmAcross)
-				if b.phase != BoosterCaught || !b.catch.Success || b.catch.Impact || b.propulsion.RunningEngines() != 0 {
+				if !caught {
 					for _, line := range trace {
 						t.Log(line)
 					}
@@ -222,9 +294,9 @@ func checkBoosterSeeds(t *testing.T, seeds []int64) {
 						b.phase, b.catch.Along-targetAlong, b.catch.Across-targetAcross,
 						b.catch.Vertical, b.catch.Horizontal, b.catch.Tilt, b.catch.AngularRate)
 				}
-				t.Logf("%s seed=%d: caught at T+%.2f s (ignAlt=%.0f m, ignXErr=%.0f m, fuel=%.1f t, along=%+.2f m, across=%+.2f m, Vz=%.2f m/s, Vh=%.2f m/s, tilt=%.2f deg)",
+				t.Logf("%s seed=%d: caught at T+%.2f s (ignAlt=%.0f m, ignXErr=%.0f m, fuel=%.1f t, along=%+.2f m, across=%+.2f m, Vz=%.2f m/s, Vh=%.2f m/s, tilt=%.2f deg, rate=%.2f deg/s)",
 					missionID, seed, b.elapsed, ignAlt, ignXErr, b.state.FuelMass/1000, b.catch.Along-targetAlong, b.catch.Across-targetAcross,
-					b.catch.Vertical, b.catch.Horizontal, b.catch.Tilt)
+					b.catch.Vertical, b.catch.Horizontal, b.catch.Tilt, b.catch.AngularRate)
 			})
 		}
 	}

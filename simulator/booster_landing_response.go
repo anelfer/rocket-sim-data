@@ -53,7 +53,9 @@ func (r landingResponse) trackCaptureGate(st gfold.State, gate, cmd physics.Vec3
 		minHorizon = 4.0 // leave time for both rotation and braking
 		blendTime  = 5.0
 	)
-	weight := smoothstep(0, blendTime, minHorizon+blendTime-t)
+	// Retain the checked plan alongside centre-of-percussion feedback
+	// while the body can still turn. Do not overwrite both lateral axes.
+	weight := smoothstep(0, blendTime, minHorizon+blendTime-t) * minHorizon / (minHorizon + math.Max(t, 0))
 	if weight == 0 {
 		return cmd
 	}
@@ -102,4 +104,93 @@ func (r landingResponse) preview(traj *gfold.Trajectory, since, lead, measured f
 	}
 	dv.Z = 0
 	return dv
+}
+
+func (r landingResponse) slewLimit(thrustAccel, maxAlpha float64) float64 {
+	alpha := math.Min(maxAlpha, thrustAccel*math.Sin(r.maxGimbal)/r.lever)
+	return math.Min(r.gimbalRate, alpha/r.bandwidth)
+}
+
+// brakeLandingRotation leads the attitude servo by the angular distance
+// required to arrest the measured pitch/yaw rate. This changes the attitude
+// reference only; the engine and attitude controllers still enforce their
+// own gimbal, angular acceleration and slew limits.
+func (b *Booster) brakeLandingRotation(direction physics.Vec3, height float64) physics.Vec3 {
+	if !b.landingPoweredPhase() || b.abortReason != landingAbortNone || height >= 4*landingUprightAltitude || height <= captureVerticalFinalFloor {
+		return direction
+	}
+	frame := b.newLandingFrame()
+	response, ok := b.landingResponse(frame)
+	if !ok {
+		return direction
+	}
+	force := b.attitude.ResultantThrust(b.propulsion.TotalThrust)
+	accel := force / (b.dryMass() + b.sensedFuelMass)
+	if accel <= 0.5*physics.G0 {
+		return direction
+	}
+	// Ramp in for the final braking manoeuvre and hand over continuously
+	// to the lug-relative controller just above the beams.
+	blend := smoothstep(captureVerticalFinalFloor, captureBrakingHeight/2, height) * (1 - smoothstep(3*landingUprightAltitude, 4*landingUprightAltitude, height))
+	rate := frame.toECI(response.rate, b.elapsed)
+	correction := response.stoppingLead(rate, accel, b.referenceAngularAccel(), blend)
+	return direction.Sub(correction).Unit()
+}
+
+func (r landingResponse) stoppingLead(rate physics.Vec3, accel, available, blend float64) physics.Vec3 {
+	if r.lever <= 0 || r.maxGimbal <= 0 || accel <= 0 || available <= 0 {
+		return physics.Vec3{}
+	}
+	alpha := math.Min(available, accel*math.Sin(r.maxGimbal)/r.lever)
+	// An unrealistically large lead would reverse the command near
+	// saturation. Limit the correction to the propulsion steering cone.
+	return limitResponse(rate.Scale(blend*rate.Norm()/(2*alpha)), math.Sin(r.maxGimbal))
+}
+
+// brakeAlongArms starts braking while the support window still has room.
+// Work at the centre of percussion, the same point used for gate tracking.
+// The independent tower checks still test both lugs at their actual contacts.
+func (r landingResponse) brakeAlongArms(tower CatchTower, along physics.Vec3, x, v,
+	height, descent, thrust, tiltAccel, command float64) float64 {
+	if r.bandwidth <= 0 || r.damping <= 0 || tower.CorridorAlong <= 0 || tower.MaxHorizontal <= 0 {
+		return command
+	}
+	rate := r.rate.Dot(along)
+	x += r.lever * r.axis.Dot(along)
+	v += r.lever * rate
+	// Constant deceleration to contact, with at least one attitude response
+	// time for the speed loop. A late position error cannot demand an instant turn.
+	t := 2 * height / (descent + captureTouchdownSpeed)
+	lag := 2 * r.damping / r.bandwidth
+	remaining := math.Max(t, lag)
+	stop := x + 0.5*v*remaining
+	half := tower.CorridorAlong / 2
+	speed := tower.MaxHorizontal
+	centred := 1 - smoothstep(half, tower.CorridorAlong, math.Abs(stop))
+	brake := math.Max(command, (-speed/2-v)/remaining)
+	required := -v / remaining
+	brake += centred * math.Max(0, required+(required-tiltAccel)-brake)
+
+	// If holding the present tilt already removes the closing speed, damp
+	// pitch rate instead of chasing the corridor centre through contact.
+	residual := v + tiltAccel*t
+	hold := (1 - smoothstep(lag, 2*lag, t)) * (1 - smoothstep(speed/2, speed, math.Abs(residual)))
+	brake += hold * (tiltAccel - rate/r.bandwidth*thrust - brake)
+	if v < 0 && stop > -half {
+		endTilt := captureFinalTiltDegrees + (tower.MaxTilt-captureFinalTiltDegrees)*smoothstep(lag, 2*lag, t)
+		// Smooth alignment is secondary to braking. If the reduced tilt
+		// cannot bring the stage inside the speed limit, retain the
+		// corridor controller's braking authority.
+		capAccel := math.Tan(endTilt*physics.DegToRad) * thrust
+		if v+capAccel*t >= -speed {
+			brake = math.Min(brake, capAccel)
+		}
+	}
+	// Leave room for the original corridor controller when still far outside.
+	near := 1 - smoothstep(2*captureVerticalFinalFloor, captureBrakingHeight/2, height)
+	inside := 1 - smoothstep(0, tower.CorridorAlong, math.Max(stop-half, 0))
+	if stop < -half {
+		inside = centred
+	}
+	return command + near*inside*(brake-command)
 }

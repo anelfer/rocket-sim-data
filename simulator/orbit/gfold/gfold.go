@@ -176,24 +176,9 @@ func (s Setup) TimeOfFlight() float64 { return float64(s.Nodes) * s.Step }
 // Objective — постановка задачи: что минимизируется и насколько жёстко
 // задана точка касания.
 //
-// Различать их приходится не из любви к общности. Приоритетная схема
-// Blackmore—Açıkmeşe—Scharf (сначала минимум промаха, потом минимум топлива
-// при этом промахе) написана для случая, когда площадка ДОСТИЖИМА и вопрос
-// лишь в том, насколько точно и насколько дёшево в неё попасть. Если же она
-// недостижима, та же схема в замкнутом контуре ведёт себя разрушительно:
-// на каждом пересчёте выгоднее потратить топливо на сокращение промаха
-// СЕЙЧАС, а посадку оставить на потом, — и поскольку «потом» наступает уже
-// с новым пересчётом, который рассуждает так же, посадочный остаток
-// проедается целиком, ни разу не будучи израсходованным по назначению.
-// Измерено на живом прогоне: промах сокращался с 54.6 до 50.1 км, после
-// чего топливо кончалось на восьми километрах высоты и ступень падала со
-// скоростью около двухсот метров в секунду.
-//
-// Поэтому в замкнутом контуре применяются только две крайние постановки:
-// точное попадание, пока оно достижимо, и мягкая посадка со свободной
-// точкой касания, когда нет. Минимум промаха остаётся — он честно отвечает
-// на вопрос «насколько близко вообще можно сесть» — но как разовая оценка,
-// а не как закон наведения.
+// Для захода на башню нужны точное попадание или жёсткая граница
+// допустимого промаха. Свободная точка касания и минимизация промаха
+// сами по себе не подтверждают достижимость захвата.
 type Objective int
 
 const (
@@ -210,6 +195,10 @@ const (
 	// точке касания: сесть мягко там, где дешевле всего. Горизонтальная
 	// цель не задаётся вовсе, промах считается по факту.
 	ObjectiveSoftLanding
+
+	// ObjectiveWithinTolerance minimises fuel within the specified horizontal
+	// acceptance radius, keeping all vertical and velocity constraints hard.
+	ObjectiveWithinTolerance
 )
 
 // Status — исход решения задачи наведения.
@@ -247,7 +236,11 @@ func (s Status) String() string {
 
 // Trajectory — найденная опорная траектория и управление на ней.
 type Trajectory struct {
-	Status Status
+	// Prefix is an optional fixed actuator transient integrated at a finer
+	// step before the optimised nodes. Its last state is node zero.
+	Prefix       *Trajectory
+	Status       Status
+	SolverStatus string // underlying cone solver result, empty before the first solve
 
 	// Step, Nodes — сетка, на которой посчитано решение.
 	Step  float64
@@ -288,7 +281,13 @@ type Trajectory struct {
 }
 
 // TimeOfFlight возвращает время полёта траектории, с.
-func (t *Trajectory) TimeOfFlight() float64 { return float64(t.Nodes) * t.Step }
+func (t *Trajectory) TimeOfFlight() float64 {
+	duration := float64(t.Nodes) * t.Step
+	if t.Prefix != nil {
+		duration += t.Prefix.TimeOfFlight()
+	}
+	return duration
+}
 
 // Command возвращает опорное ускорение, положение и скорость в момент
 // времени since (секунд от начала траектории). Между узлами линейно
@@ -298,6 +297,12 @@ func (t *Trajectory) TimeOfFlight() float64 { return float64(t.Nodes) * t.Step }
 // пережившее собственное расчётное время полёта, обязано продолжать
 // выдавать осмысленную команду, а не обрываться.
 func (t *Trajectory) Command(since float64) (accel, position, velocity physics.Vec3) {
+	if t.Prefix != nil {
+		if since < t.Prefix.TimeOfFlight() {
+			return t.Prefix.Command(since)
+		}
+		since -= t.Prefix.TimeOfFlight()
+	}
 	if len(t.Accel) == 0 {
 		return physics.Vec3{}, physics.Vec3{}, physics.Vec3{}
 	}
@@ -324,6 +329,12 @@ func (t *Trajectory) Command(since float64) (accel, position, velocity physics.V
 
 // MassAt возвращает запланированную массу в момент since, кг.
 func (t *Trajectory) MassAt(since float64) float64 {
+	if t.Prefix != nil {
+		if since < t.Prefix.TimeOfFlight() {
+			return t.Prefix.MassAt(since)
+		}
+		since -= t.Prefix.TimeOfFlight()
+	}
 	if len(t.Mass) == 0 {
 		return 0
 	}

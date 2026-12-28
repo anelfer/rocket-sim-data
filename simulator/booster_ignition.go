@@ -242,22 +242,19 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 	alt := nav.Altitude
 	vz, vh := descentComponents(nav)
 
-	// Группа берётся та же, с которой импульс и начнётся.
-	// Группа розжига выбирается не заранее, а в момент розжига — по
-	// предсказанным массе, скорости и высоте (см. landingIgnitionGroupFor).
-	groupIdx := 0
-	groupChosen := false
+	// Predict the same restart group as the controller. After ignition only
+	// use the actual remaining engines and preserve the current dwell timer.
+	groupIdx := b.landingIgnitionGroup(nav)
+	liveGroup := b.landingPoweredPhase() && b.landingGroupIndex >= 0 &&
+		b.landingGroupIndex < len(landingEngineSequence)
 	dwell := 0.0
-	if b.landingPoweredPhase() && b.landingGroupIndex >= 0 &&
-		b.landingGroupIndex < len(landingEngineSequence) {
+	if liveGroup {
 		groupIdx = b.landingGroupIndex
-		groupChosen = true
 		dwell = b.landingGroupDwell
 	}
-
 	out := landingPrediction{MinMargin: math.Inf(1)}
 	groups := landingEngineSequence
-	if groupChosen {
+	if liveGroup {
 		// Cap the forecast by the live set. Later shutdowns cannot
 		// bring a failed chamber back or enlarge a selected pair.
 		groups = append([]int(nil), landingEngineSequence...)
@@ -268,12 +265,17 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 		for i := groupIdx; i < len(groups); i++ {
 			groups[i] = min(groups[i], live)
 		}
-		out.ArrivalGroup = groups[groupIdx]
 	}
+	out.ArrivalGroup = groups[groupIdx]
 	travel := 0.0
 	burning := true
 	// Continue the measured transient across the Coast → Landing change.
 	applied := 0.0
+	startupAge := 0.0
+	starting := b.startup != nil && (!liveGroup || (b.landingIgnitedAt > 0 && groupIdx == 0))
+	if liveGroup {
+		startupAge = math.Max(0, b.elapsed-b.landingIgnitedAt)
+	}
 	if b.landingPoweredPhase() {
 		applied = b.attitude.ResultantThrust(b.propulsion.TotalThrust) / math.Max(dry+fuel, 1)
 	}
@@ -290,7 +292,7 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 	// двумерный цикл замораживал один угол атаки на весь спуск и поэтому
 	// обещал торможение, которого настоящий контур в плотных слоях удержать
 	// не мог.
-	if nav.Altitude > ignitionAltitude {
+	if !b.landingPoweredPhase() && nav.Altitude > ignitionAltitude {
 		coast, ok := b.predictCoastIntercept(nav, ignitionAltitude,
 			180-aoaCoast, alignTime)
 		if !ok {
@@ -392,14 +394,6 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 				return out
 			}
 			perEngine := vehicle.ThrustAtAltitude(stage, atm.Pressure)
-
-			// Группа розжига — по фактическим массе, скорости и высоте в
-			// момент розжига, а не назначенная заранее.
-			if !groupChosen {
-				groupChosen = true
-				groupIdx = landingIgnitionGroupFor(left, v, mass, perEngine, g, dragAcc)
-				out.ArrivalGroup = landingEngineSequence[groupIdx]
-			}
 
 			// Потребное замедление вдоль траектории, чтобы прийти к земле
 			// со скоростью касания: v² = v_кас² + 2·a·s, где s — остаток
@@ -509,9 +503,16 @@ func (b *Booster) predictLanding(nav orbit.NavState,
 				want = physics.Clamp(math.Max(need+gAlong, 0.78*full), floor, full)
 			}
 
-			thrustAcc, applied = landingResponseStep(applied, want, ignitionPredictStep)
+			flowAcc := 0.0
+			if starting && groupIdx == 0 && full > 0 {
+				age := startupAge + float64(i)*ignitionPredictStep
+				thrustAcc, flowAcc, applied = b.startup.advance(age, ignitionPredictStep, full, applied, want)
+			} else {
+				thrustAcc, applied = landingResponseStep(applied, want, ignitionPredictStep)
+				flowAcc = thrustAcc
+			}
 			isp := stage.VacuumISP - (stage.VacuumISP-stage.SeaLevelISP)*physics.Clamp(atm.Pressure/physics.Atmosphere(0).Pressure, 0, 1)
-			flow := thrustAcc * mass / (isp * physics.G0)
+			flow := flowAcc * mass / (isp * physics.G0)
 			fuel -= flow * ignitionPredictStep
 			if fuel < 0 {
 				fuel = 0

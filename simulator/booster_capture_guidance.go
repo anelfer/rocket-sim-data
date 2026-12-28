@@ -39,6 +39,7 @@ const (
 	captureTouchdownSpeed     = 2.20
 	captureNominalDecel       = 5.60
 	captureVerticalFinalFloor = 12.5
+	captureFinalTiltDegrees   = 2.0
 	captureFinalAlongTarget   = -1.0
 	captureResponseLead       = 0.21
 	captureAttemptLimit       = 45.0
@@ -183,7 +184,10 @@ func (b *Booster) captureThrust(nav orbit.NavState) (physics.Vec3, bool) {
 	g := physics.GravityMagnitudeAtAltitude(nav.Altitude)
 	leadHeight := math.Max(height-descent*captureResponseLead, 0)
 	brakingSpeed := math.Sqrt(captureTouchdownSpeed*captureTouchdownSpeed + 2*captureGlideDecel*leadHeight)
-	targetDescent := math.Min(captureDescentMaxSpeed, brakingSpeed)
+	// Blend from the gate crossing speed to the final braking profile.
+	entryBlend := smoothstep(captureVerticalFinalFloor, captureBrakingHeight, height)
+	speedLimit := captureDescentMaxSpeed + (fastGateDescent-captureDescentMaxSpeed)*entryBlend
+	targetDescent := math.Min(speedLimit, brakingSpeed)
 	feedforward := 0.0
 	if brakingSpeed <= targetDescent+1.5 && brakingSpeed > 0.1 {
 		ffScale := physics.Clamp(1.0-(brakingSpeed-targetDescent)/1.5, 0, 1)
@@ -203,6 +207,7 @@ func (b *Booster) captureThrust(nav orbit.NavState) (physics.Vec3, bool) {
 	vertical := math.Max(aVertCmd*mass, 0.95*minGroupThrust)
 
 	along, across, alongVel, acrossVel := b.captureTranslationalState(nav)
+	bodyAlong, bodySpeed := along, alongVel
 	armBlend := 0.25 + 0.75*(1.0-physics.Clamp(height/16.0, 0, 1))
 	realArmFrac := 1.0 - physics.Clamp((height-1.5)/10.5, 0, 1)
 	targetAlong, baseTargetAcross := b.tower.trackedTarget(armBlend * b.towerReply.baseAcross)
@@ -330,7 +335,7 @@ func (b *Booster) captureThrust(nav orbit.NavState) (physics.Vec3, bool) {
 	farAlong := physics.Clamp((math.Abs(errAlong)-6.0)/14.0, 0, 1)
 	farAcross := physics.Clamp((math.Abs(errAcross)-16.0)/18.0, 0, 1)
 	farLat := math.Max(farAlong, farAcross)
-	baseTiltDeg := 2.0 + 1.0*physics.Clamp(height/14.0, 0, 1)
+	baseTiltDeg := captureFinalTiltDegrees + physics.Clamp(height/14.0, 0, 1)
 	if height < 22.0 && math.Abs(errAcross) > 0.80 {
 		baseTiltDeg += 0.75 * physics.Clamp((math.Abs(errAcross)-0.80)/1.2, 0, 1)
 	}
@@ -469,8 +474,21 @@ func (b *Booster) captureThrust(nav orbit.NavState) (physics.Vec3, bool) {
 	if b.gfoldCommandUsable() {
 		accel := physics.ECIToECEF(b.gfold.command, b.elapsed).Scale(1 / mass)
 		blend := 0.5 * physics.Clamp((height-captureVerticalFinalFloor)/captureBrakingHeight, 0, 1)
-		aAlong += blend * (accel.Dot(b.tower.along) - aAlong)
+		// Keep the full damping of a body that is still rotating.
+		// The translational feed-forward has no attitude state of its own.
+		aAlong += blend * (accel.Dot(b.tower.along) - aAlong - 1.12*(aTiltAlong-refAlongAccel))
 		aAcross += blend * (accel.Dot(b.tower.across) - aAcross)
+	}
+
+	// Use the measured body state here. The offset and rate used by the
+	// corridor above already include rotation and must not be added twice.
+	if height < captureBrakingHeight/2 && acrossClearErr < mouthHalfClear {
+		f := b.newLandingFrame()
+		if r, ok := b.landingResponse(f); ok {
+			alongAxis := f.projectVelocity(b.towerLateralVector(1, 0), b.elapsed)
+			aAlong = r.brakeAlongArms(b.tower, alongAxis, bodyAlong-targetAlong, bodySpeed,
+				height, descent, vertical/mass, aTiltAlong, aAlong)
+		}
 	}
 
 	// Поперечный створ рук (±1.15 м) впятеро уже продольного (±6.0 м), поэтому

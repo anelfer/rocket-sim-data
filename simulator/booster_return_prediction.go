@@ -211,6 +211,11 @@ func (b *Booster) coastIgnitionAttitudeModel(mass float64) coastAttitudeModel {
 			DynamicPressure:        physics.DynamicPressure(atm.Density*b.returnDensityFactor(), airspeed),
 		}
 		shadow.elapsed = b.elapsed + t
+		// Keep the last known ignition target fixed during the rollout.
+		if b.startup != nil {
+			nav.RadialVelocity = velocity.Dot(frame.Up)
+			shadow.coastPredTgo = math.Max(0, b.coastPredTgo-t)
+		}
 		input.TargetOrientation, input.Target = shadow.boosterCoastTarget(nav, dt)
 		input.Frame = frame
 		input.AirRelative = air

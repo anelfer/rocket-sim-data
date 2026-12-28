@@ -166,7 +166,10 @@ func (b *Booster) updateLandingPlan(nav orbit.NavState) {
 	b.plan.Valid = true
 
 	// --- 1. Пассивный участок: куда и с чем придём -------------------------
-	ignition, reachable := b.landingBurnIgnitionAltitude(nav)
+	ignition, reachable := nav.Altitude, true
+	if b.phase == BoosterCoast {
+		ignition, reachable = b.landingIgnitionThreshold(nav)
+	}
 	aoaCoast := b.coastAngleOfAttack(nav)
 	align := b.ignitionAlignDelay(nav)
 	p := b.predictLanding(nav, ignition, aoaCoast, align)
@@ -190,7 +193,16 @@ func (b *Booster) updateLandingPlan(nav orbit.NavState) {
 	// динамике нет ни того ни другого, ответила бы про другой аппарат.
 	b.plan.TerminalOK = false
 	b.plan.TerminalStatus = gfold.StatusFailed
-	if reachable && p.Reached && !p.Dry {
+	if b.landingPoweredPhase() {
+		// A live solution is available on the powered leg. Do not solve a
+		// hypothetical second ignition or overwrite the active tracking limits.
+		b.plan.TerminalStatus = b.gfold.status
+		b.plan.TerminalOK = b.gfoldCommandUsable()
+		if b.plan.TerminalOK {
+			b.plan.TerminalMiss = b.gfold.miss
+			b.plan.TerminalTof = math.Max(0, b.gfold.timeOfFlig-(b.elapsed-b.gfold.solvedAt))
+		}
+	} else if reachable && p.Reached && !p.Dry {
 		if traj := b.probeTerminal(nav, p); traj != nil {
 			b.plan.TerminalStatus = traj.Status
 			b.plan.TerminalMiss = traj.Miss

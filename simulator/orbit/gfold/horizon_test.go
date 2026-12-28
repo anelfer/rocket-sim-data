@@ -79,3 +79,20 @@ func TestPlanPreservesSolverFailureAndWideSearchBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestTrajectoryFixedPrefix(t *testing.T) {
+	z := func(v float64) physics.Vec3 { return physics.Vec3{Z: v} }
+	rise := &Trajectory{Nodes: 2, Step: 0.25, Accel: []physics.Vec3{z(0), z(1), z(2)},
+		Position: []physics.Vec3{z(10), z(9), z(8)}, Velocity: []physics.Vec3{z(-4), z(-4), z(-4)}, Mass: []float64{12, 11, 10}}
+	plan := Trajectory{Prefix: rise, Nodes: 1, Step: 1, Accel: []physics.Vec3{z(3), z(4)},
+		Position: []physics.Vec3{z(8), z(4)}, Velocity: []physics.Vec3{z(-4), z(-4)}, Mass: []float64{10, 8}}
+	if plan.TimeOfFlight() != 1.5 {
+		t.Fatalf("combined duration %v", plan.TimeOfFlight())
+	}
+	for _, tc := range []struct{ at, acc, pos, mass float64 }{{-1, 0, 10, 12}, {.25, 1, 9, 11}, {.5, 3, 8, 10}, {1, 3.5, 6, 9}, {2, 4, 4, 8}} {
+		a, p, v := plan.Command(tc.at)
+		if a != z(tc.acc) || p != z(tc.pos) || v != z(-4) || plan.MassAt(tc.at) != tc.mass {
+			t.Fatalf("at %v got a=%v p=%v v=%v m=%v", tc.at, a, p, v, plan.MassAt(tc.at))
+		}
+	}
+}
